@@ -78,7 +78,7 @@ def _channel_table(skimmers: list[Skimmer], width: int = 70) -> str:
     rows = []
     for sk in skimmers:
         for ch in sorted(sk.channels.values(), key=lambda c: c.offset_hz):
-            if not ch.decoder.valid:
+            if not ch.decoder.valid or ch.junk:
                 continue
             text = " ".join(ch.text.split())[-width:]
             rows.append(f"{(sk.center_hz + ch.offset_hz) / 1e3:9.1f} {ch.decoder.wpm:3.0f} WPM "
@@ -171,7 +171,8 @@ def cmd_file(a: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         pass
     print(f"\n{sk.now:.0f} s of IQ at {fs / 1e3:g} ksps in {time.time() - t0:.1f} s; "
-          f"{len(sk.channels)} channels open, {len(sk.spots)} spots")
+          f"{len(sk.channels)} channels open ({sum(c.junk for c in sk.channels.values())} judged not CW), "
+          f"{len(sk.spots)} spots")
     if a.text:
         print(_channel_table([sk]))
     if a.plot:

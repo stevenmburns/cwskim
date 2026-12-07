@@ -83,6 +83,14 @@ class CallTracker:
 
     def _word(self, word: str, now: float) -> list[tuple[str, str]]:
         prev = self.words[-1] if self.words else ""
+        # A slightly long gap inside a call splits it ("N6 HU"). If neither piece is a call
+        # but the two together are, take the joined call in place of this piece.
+        joined = prev + word
+        if prev and not is_call(prev) and not is_call(word) and not prev.startswith(CQ_WORDS) \
+                and prev not in ("DE", "QRZ") and is_call(joined):
+            self.words.pop()
+            prev = self.words[-1] if self.words else ""
+            word = joined
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):

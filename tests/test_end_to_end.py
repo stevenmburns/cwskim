@@ -56,3 +56,23 @@ def test_digital_windows_are_skipped():
         calls[exclude is None] = {s.call for s in sk.spots}
     assert calls[True] == {"K1ABC"}                 # default: the FT8 window is left alone
     assert calls[False] == {"K1ABC", "W2XYZ"}       # --keep-digital: both
+
+
+def test_rtty_next_to_cw_is_not_decoded_or_spotted():
+    """An RTTY signal (170 Hz shift, 45.45 baud, random bits) beside a CW station."""
+    fs, seconds = 48000, 25
+    rng = np.random.default_rng(9)
+    st = [synth.Station(call="K1ABC", offset_hz=-3000.0, wpm=25, snr_db=18, text="CQ TEST K1ABC K1ABC",
+                        jitter=0.0, gap_s=1.0)]
+    iq = synth.render(st, fs, seconds, seed=9)
+    n = len(iq)
+    bits = rng.integers(0, 2, int(seconds * 45.45) + 1)
+    f = 4000.0 + 170.0 * bits[(np.arange(n) * 45.45 / fs).astype(int)]
+    amp = np.sqrt(500.0 / fs * 10 ** (18 / 10))
+    iq = iq + (amp * np.exp(2j * np.pi * np.cumsum(f) / fs)).astype(np.complex64)
+    sk = Skimmer(fs, 0.0, start_time=0)
+    for i in range(0, n, 4800):
+        sk.process(iq[i:i + 4800])
+    assert [s.call for s in sk.spots] == ["K1ABC"]
+    shown = [c for c in sk.channels.values() if not c.junk and c.text.strip() and abs(c.offset_hz - 4085) < 400]
+    assert shown == [], [(c.offset_hz, c.text[-60:]) for c in shown]

@@ -135,7 +135,7 @@ class WebView:
             chans = [[round((sk.center_hz + c.offset_hz) / 1e3, 2), round(c.decoder.wpm), round(c.decoder.snr_db + enbw),
                       c.call, " ".join(c.text.split())[-70:]]
                      for c in sorted(sk.channels.values(), key=lambda c: c.offset_hz)
-                     if c.decoder.valid and c.text.strip()]
+                     if c.decoder.valid and not c.junk and c.text.strip()]
             self._send({"t": "chan", "b": i, "ch": chans})
 
     def close(self) -> None:

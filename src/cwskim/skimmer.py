@@ -31,6 +31,30 @@ class Channel:
     text: str = ""                # everything decoded so far (trimmed)
     opened: float = 0.0           # stream time it was opened, s
     call: str = ""                # the last call spotted on this channel
+    junk: bool = False            # decoding as noise or a non-CW signal (see looks_like_junk)
+
+
+SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: tiny symbols, or none at all
+MAX_PLAUSIBLE_WPM = 48
+
+
+def looks_like_junk(text: str, wpm: float) -> bool:
+    """True when a channel's recent text is not plausibly Morse sent by a person.
+
+    Noise, RTTY, PSK and other digital signals decode as streams of the
+    shortest symbols (E, I, S, T, H, 5), usually at the decoder's top speed,
+    or as element patterns that aren't Morse characters at all (*). Real CW
+    text, even "CQ TEST K1ABC", has plenty of other letters and few *s: even
+    a 4 dB station on the synthetic bands decodes with under 10% *.
+    """
+    if wpm >= MAX_PLAUSIBLE_WPM:
+        return True
+    recent = [c for c in text[-120:] if c != " "]
+    if len(recent) < 20:
+        return False
+    short = sum(c in SHORT_SYMBOLS for c in recent) / len(recent)
+    unknown = recent.count("*") / len(recent)
+    return short >= 0.7 or unknown >= 0.2
 
 
 class Skimmer:
@@ -69,6 +93,7 @@ class Skimmer:
         if exclude is None:
             exclude = [(lo, hi) for _, lo, hi in digital_windows()]
         self.exclude = exclude
+        self.wide_bins = max(3, int(round(280.0 / self.stft.bin_hz)))
         freqs = center_hz + self.stft.bin_offset_hz(np.arange(self.stft.n))
         half = self.stft.bin_hz
         self.allowed = np.zeros(self.stft.n, dtype=bool)
@@ -119,10 +144,15 @@ class Skimmer:
             if any(abs(k - a) <= 10 and p90[a] > 300 * p90[k] for a in accepted):
                 continue
             accepted.append(int(k))
+        # Three or more peaks packed within a few hundred Hz are one wide signal
+        # (RTTY, packet, Olivia...), not a pileup of CW stations: open nothing there.
+        wide = {k for k in accepted if sum(abs(k - j) <= self.wide_bins for j in accepted) >= 3}
         for k in accepted:
-            if any(abs(k - b) <= 1 for b in self.channels):
+            if k in wide or any(abs(k - b) <= 3 for b in self.channels):
                 continue
             self._open(k, p90)
+        for b in [b for b in self.channels if any(abs(b - k) <= 1 for k in wide)]:
+            self._close(b)
         for b, ch in list(self.channels.items()):
             if ch.decoder.idle_seconds() > self.idle_close_s and self.now - ch.opened > self.idle_close_s:
                 self._close(b)
@@ -149,6 +179,9 @@ class Skimmer:
         if not text:
             return
         ch.text = (ch.text + text)[-400:]
+        ch.junk = looks_like_junk(ch.text, ch.decoder.wpm)
+        if ch.junk:                       # keep decoding, so it recovers if real CW appears, but stay quiet
+            return
         if self.on_text:
             self.on_text(ch, text)
         for call, kind in ch.tracker.add_text(text, self.now):

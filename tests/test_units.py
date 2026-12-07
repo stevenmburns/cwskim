@@ -168,3 +168,28 @@ def test_hl2_packet_parse():
     assert x[0, 0] == pytest.approx((1 + 2j) / 2 ** 23)      # Q negated: the HL2 spectrum is mirrored
     assert x[3, 1] == pytest.approx((-5 - 7j) / 2 ** 23)
     assert sources.parse_packet(b"\xef\xfe\x01\x07" + bytes(1028), nrx) is None
+
+
+# --- real-band fixes: junk channels and split calls ---------------------------------
+
+def test_looks_like_junk():
+    from cwskim.skimmer import looks_like_junk
+    assert looks_like_junk("E*VDLUEISEEEIE E EIEEEEI IEIEES EIET EIIE TE", 30)
+    assert looks_like_junk("CQ TEST K1ABC", 55)                         # beyond a plausible hand speed
+    assert not looks_like_junk("CQ TEST K1ABC K1ABC CQ TEST K1ABC K1ABC", 28)
+    assert not looks_like_junk("VVI SE W1AW = CO RRACTICE ST", 18)
+    assert not looks_like_junk("E E I", 25)                             # too little to judge
+    assert looks_like_junk("***TT*V*UNSEF E*KIE*TWT MGMAPN*A*", 30)       # an RTTY tone
+    assert not looks_like_junk("M1ZE B CQ TEST M1ZIB M1ZIB K Q TEST M1ZIB M1ZIB CMT TEST M1ZIB", 30)  # 2 dB CW
+
+
+def test_tracker_joins_a_split_call():
+    tr = CallTracker()
+    got = tr.add_text("CQCQ P OTA DE N6 HU K CQCQ P OTA DE N6 HU K ", 0)
+    assert got == [("N6HU", "CQ")]
+
+
+def test_tracker_does_not_join_two_calls():
+    tr = CallTracker(all_calls=True)
+    got = tr.add_text("K1ABC W2XYZ K1ABC W2XYZ ", 0)
+    assert set(got) == {("K1ABC", "DX"), ("W2XYZ", "DX")}
