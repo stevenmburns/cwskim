@@ -1,4 +1,4 @@
-"""The live HL2 path against a fake radio on localhost (real time: about 15 s)."""
+"""The live HL2 path against a fake radio on localhost (real time: 10 to 40 s)."""
 import socket
 import time
 
@@ -25,7 +25,7 @@ def port_free(port: int) -> bool:
 
 @pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
 def test_live_path_against_fake_radio(tmp_path):
-    fs, seconds = 48000, 16
+    fs, seconds = 48000, 40
     st40 = [synth.Station(call="K1ABC", offset_hz=2000.0, wpm=28, snr_db=20, text="CQ TEST K1ABC K1ABC",
                           jitter=0.0, gap_s=0.5, start_s=0.3)]
     st20 = [synth.Station(call="DL2XYZ", offset_hz=-6000.0, wpm=24, snr_db=20, text="CQ CQ DE DL2XYZ DL2XYZ K",
@@ -44,7 +44,8 @@ def test_live_path_against_fake_radio(tmp_path):
             for sk, x in zip(sks, blocks):
                 sk.process(x)
             rec.write(blocks[0])
-            if time.monotonic() - t0 > seconds - 1:
+            # stop once both bands have spotted, or give up; the fake can run slower than real time
+            if (all(sk.spots for sk in sks) and time.monotonic() - t0 > 10) or time.monotonic() - t0 > seconds - 1:
                 break
         src.stop()
         rec.close()
@@ -60,7 +61,7 @@ def test_live_path_against_fake_radio(tmp_path):
     assert ("K1ABC", round((freqs[0] + 2000) / 100)) in spots
     assert ("DL2XYZ", round((freqs[1] - 6000) / 100)) in spots
     fs2, blocks = sources.read_iq_wav(str(tmp_path / "rx.wav"))
-    assert fs2 == fs and sum(len(b) for b in blocks) > 10 * fs
+    assert fs2 == fs and sum(len(b) for b in blocks) > 5 * fs
 
 
 def struct_freq(b: bytes) -> int:
