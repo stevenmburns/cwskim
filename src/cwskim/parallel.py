@@ -50,8 +50,14 @@ class BandState:
 
 def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
     """One band: feed blocks to a Skimmer, report spots, snapshots and rows."""
+    import signal
     from .skimmer import Skimmer
     from .web import RowMaker, channel_rows
+
+    # Ctrl-C reaches every process in the console on Windows (and the process group
+    # elsewhere). The main process stops the workers itself, so they ignore it.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    parent = mp.parent_process()
 
     sk = Skimmer(cfg.fs, cfg.center_hz, all_calls=cfg.all_calls, exclude=cfg.exclude,
                  on_spot=lambda s: outq.put(("spot", i, s)))
@@ -59,7 +65,12 @@ def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
         sk.on_frames = RowMaker(sk, lambda px: outq.put(("row", i, px)))
     last = 0.0
     while True:
-        x = inq.get()
+        try:
+            x = inq.get(timeout=2.0)
+        except queue.Empty:
+            if parent is not None and not parent.is_alive():   # main process killed: don't linger
+                return
+            continue
         if x is None:
             break
         sk.process(x)

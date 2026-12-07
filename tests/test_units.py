@@ -82,29 +82,29 @@ def test_stft_tone_lands_in_its_bin_and_noise_is_unit():
 # --- spotting ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("w,ok", [("K1ABC", True), ("W6UDF", True), ("9A3NPL", True), ("HB9QOH", True),
-                                  ("S50A", True), ("KH6XX/P", True), ("5NN", False), ("599", False),
+                                  ("S50A", True), ("KH6XX/P", True), ("T8M", True), ("5NN", False), ("599", False), ("73TUEE", False),
                                   ("TEST", False), ("CQ", False), ("E5", False), ("K1", False)])
 def test_is_call(w, ok):
     assert is_call(w) == ok
 
 
 def test_tracker_spots_cq_after_two():
-    tr = CallTracker()
+    tr = CallTracker(hold_s=0)
     assert tr.add_text("CQ TEST K1ABC ", 0) == []
     assert tr.add_text("K1ABC ", 1) == [("K1ABC", "CQ")]
     assert tr.add_text("CQ TEST K1ABC K1ABC ", 10) == []           # reported once
 
 
 def test_tracker_runner_before_test():
-    tr = CallTracker()
+    tr = CallTracker(hold_s=0)
     tr.add_text("TU W1AW TEST TU W1AW TEST ", 0)
     assert "W1AW" in tr.reported
 
 
 def test_tracker_skips_calls_in_a_qso_unless_asked():
     text = "OH9EW 5NN 3 N4C OH9EW 5NN 3 N4C "
-    assert CallTracker().add_text(text, 0) == []
-    got = CallTracker(all_calls=True).add_text(text, 0)
+    assert CallTracker(hold_s=0).add_text(text, 0) == []
+    got = CallTracker(all_calls=True, hold_s=0).add_text(text, 0)
     assert ("OH9EW", "DX") in got and ("N4C", "DX") in got
 
 
@@ -184,12 +184,39 @@ def test_looks_like_junk():
 
 
 def test_tracker_joins_a_split_call():
-    tr = CallTracker()
+    tr = CallTracker(hold_s=0)
     got = tr.add_text("CQCQ P OTA DE N6 HU K CQCQ P OTA DE N6 HU K ", 0)
     assert got == [("N6HU", "CQ")]
 
 
 def test_tracker_does_not_join_two_calls():
-    tr = CallTracker(all_calls=True)
+    tr = CallTracker(all_calls=True, hold_s=0)
     got = tr.add_text("K1ABC W2XYZ K1ABC W2XYZ ", 0)
     assert set(got) == {("K1ABC", "DX"), ("W2XYZ", "DX")}
+
+
+def test_tracker_holds_and_picks_the_best_variant():
+    from cwskim.spotter import similar
+    assert similar("N2RRA", "I2RRA") and similar("KT8M", "T8M") and not similar("K1ABC", "W2XYZ")
+    tr = CallTracker(hold_s=15)
+    assert tr.add_text("CQ TEST N2RRA N2RRA ", 0) == []            # qualified, but held
+    assert tr.add_text("CQ TEST I2RRA I2RRA CQ TEST N2RRA N2RRA ", 5) == []
+    assert tr.due(16) == [("N2RRA", "CQ")]                          # I2RRA has less support
+    assert tr.due(30) == []                                         # and is never reported
+
+
+def test_tracker_prefers_the_longer_call_on_a_tie():
+    tr = CallTracker(hold_s=15)
+    tr.add_text("CQ TEST T8M T8M ", 0)                              # first letter lost while locking on
+    tr.add_text("CQ TEST KT8M KT8M ", 6)
+    assert tr.due(16) == []                                         # T8M loses to KT8M (same count, longer)
+    assert tr.due(22) == [("KT8M", "CQ")]
+
+
+def test_no_join_into_a_non_call():
+    assert CallTracker(hold_s=0).add_text("73 TU EE 73 TU EE ", 0) == []
+
+
+def test_slow_t_junk():
+    from cwskim.skimmer import looks_like_junk
+    assert looks_like_junk("T T T TT T E T TT", 9)

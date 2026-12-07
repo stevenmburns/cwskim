@@ -17,8 +17,8 @@ def test_waterfall_png(tmp_path):
     pytest.importorskip("matplotlib")
     from cwskim.plot import WaterfallRecorder, plot
     wf = WaterfallRecorder(200.0)
-    r = evaluate.run(stations(), fs=48000, seconds=15, seed=1, on_frames=wf)
-    assert len(wf.rows) >= 140                                   # 10 rows a second
+    r = evaluate.run(stations(), fs=48000, seconds=30, seed=1, on_frames=wf)
+    assert len(wf.rows) >= 290                                   # 10 rows a second
     out = tmp_path / "wf.png"
     plot(r.skimmer, wf, str(out), "test")
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and out.stat().st_size > 20000
@@ -47,11 +47,12 @@ def test_web_view_streams_rows_channels_and_spots():
         events = urllib.request.urlopen(f"http://127.0.0.1:{port}/events", timeout=5)
         init = json.loads(events.readline().decode()[len("data: "):])
         assert init["t"] == "init" and init["bands"][0]["name"] == "40 m"
-        iq = synth.render(stations(), fs, 15, seed=1)
+        iq = synth.render(stations(), fs, 30, seed=1)
         for i in range(0, len(iq), 4800):
             sk.process(iq[i:i + 4800])
-            view._last_tick = 0                     # let tick() send every block
-            view.tick()
+            if i % 48000 == 0:
+                view._last_tick = 0                 # let tick() send once a second of signal
+                view.tick()
         kinds, spot_calls = set(), set()
         for _ in range(400):
             line = events.readline().decode().strip()

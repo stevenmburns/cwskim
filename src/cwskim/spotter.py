@@ -19,9 +19,20 @@ import time
 
 # Prefix of one to three characters ending in a digit, then one to four letters,
 # optionally /P, /M, /QRP or a portable suffix. "5NN", "599" and "TEST" don't match.
-CALL_RE = re.compile(r"^(?=[A-Z0-9/]*[A-Z])([A-Z0-9]{0,2}[A-Z][0-9]|[A-Z0-9][0-9]|[A-Z]{1,2}[0-9]{1,2})[A-Z]{1,4}(/[A-Z0-9]{1,4})?$")
+# No ITU prefix starts with two digits, so "73TU" is not a call.
+CALL_RE = re.compile(r"^(?=[A-Z0-9/]*[A-Z])(?![0-9]{2})([A-Z0-9]{0,2}[A-Z][0-9]|[A-Z]{1,2}[0-9]{1,2})[A-Z]{1,4}(/[A-Z0-9]{1,4})?$")
 NOT_CALLS = {"5NN", "TU", "CQ", "TEST", "DE", "QRZ", "AGN", "NR", "BK", "RR", "TNX"}
 CQ_WORDS = ("CQ", "TEST")
+
+
+def similar(a: str, b: str) -> bool:
+    """One character apart: substituted, added or dropped (N2RRA / I2RRA, KT8M / T8M)."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return a == b
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long_ = sorted((a, b), key=len)
+    return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
 
 
 def is_call(word: str) -> bool:
@@ -53,14 +64,17 @@ class CallTracker:
     """Per channel: collects words as they are decoded, and reports calls worth spotting.
 
     A call qualifies once it has been decoded `repeats` times within
-    `window_s`. Like the Reverse Beacon Network, only stations calling CQ are
+    `window_s`, and is reported `hold_s` later unless a call one character
+    away (a misread of the same station) has more support by then. Like the Reverse Beacon Network, only stations calling CQ are
     spotted unless `all_calls` is set: the call must come shortly after CQ,
     TEST, DE or QRZ, or right before TEST or CQ ("TU K1ABC TEST"). Other calls
     in a QSO belong to the station being worked, who is on another frequency.
     """
 
-    def __init__(self, repeats: int = 2, window_s: float = 60.0, all_calls: bool = False):
+    def __init__(self, repeats: int = 2, window_s: float = 60.0, all_calls: bool = False, hold_s: float = 15.0):
         self.repeats = repeats
+        self.hold_s = hold_s              # wait this long after a call qualifies, for a better-supported variant
+        self.pending: dict[str, float] = {}
         self.window_s = window_s
         self.all_calls = all_calls
         self.partial = ""
@@ -98,17 +112,28 @@ class CallTracker:
             if any(w.startswith(CQ_WORDS) or w in ("DE", "QRZ") for w in list(self.words)[-4:]):
                 self.cq_context.add(word)
         self.words.append(word)
-        found = []
         for call in (word, prev):
-            if not is_call(call) or call in self.reported or len(self.seen[call]) < self.repeats:
+            if not is_call(call) or len(self.seen[call]) < self.repeats:
                 continue
-            if call in self.cq_context:
-                found.append((call, "CQ"))
-            elif self.all_calls:
-                found.append((call, "DX"))
-            else:
+            if call in self.cq_context or self.all_calls:
+                self.pending.setdefault(call, now)
+        return self.due(now)
+
+    def due(self, now: float) -> list[tuple[str, str]]:
+        """Calls whose hold time is over. Among calls one character apart on this
+        channel, only the best supported is reported: most decodes, then the longer."""
+        found = []
+        for call, t in list(self.pending.items()):
+            if now - t < self.hold_s:
+                continue
+            del self.pending[call]
+            rivals = [c for c in self.seen if c != call and similar(c, call) and self.seen[c]]
+            def support(c: str) -> tuple:
+                return (len([x for x in self.seen[c] if now - x < self.window_s]), len(c))
+            if any(support(r) > support(call) for r in rivals) or any(similar(call, r) for r in self.reported):
                 continue
             self.reported.add(call)
+            found.append((call, "CQ" if call in self.cq_context else "DX"))
         return found
 
 
@@ -125,5 +150,9 @@ class SpotFilter:
         if any(abs(f - spot.freq_hz) < self.near_hz for _, f in recent):
             self.last[spot.call] = recent
             return False
+        for other, seen in self.last.items():       # a misread of a station already spotted here
+            if other != spot.call and similar(other, spot.call) and any(
+                    spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
+                return False
         self.last[spot.call] = recent + [(spot.time, spot.freq_hz)]
         return True

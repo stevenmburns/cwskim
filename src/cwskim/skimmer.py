@@ -50,6 +50,8 @@ def looks_like_junk(text: str, wpm: float) -> bool:
     if wpm >= MAX_PLAUSIBLE_WPM:
         return True
     recent = [c for c in text[-120:] if c != " "]
+    if len(recent) >= 8 and sum(c in "ET" for c in recent) / len(recent) >= 0.8:
+        return True                       # slow on/off with no structure: "T T T TT"
     if len(recent) < 20:
         return False
     short = sum(c in SHORT_SYMBOLS for c in recent) / len(recent)
@@ -177,6 +179,8 @@ class Skimmer:
     def _feed(self, ch: Channel, amp: np.ndarray, noise_rms: float) -> None:
         text = ch.decoder.feed(amp, noise_rms)
         if not text:
+            if not ch.junk:
+                self._spot(ch, ch.tracker.due(self.now))
             return
         ch.text = (ch.text + text)[-400:]
         ch.junk = looks_like_junk(ch.text, ch.decoder.wpm)
@@ -184,7 +188,10 @@ class Skimmer:
             return
         if self.on_text:
             self.on_text(ch, text)
-        for call, kind in ch.tracker.add_text(text, self.now):
+        self._spot(ch, ch.tracker.add_text(text, self.now))
+
+    def _spot(self, ch: Channel, calls: list[tuple[str, str]]) -> None:
+        for call, kind in calls:
             spot = Spot(time=self.start_time + self.now, freq_hz=self.center_hz + ch.offset_hz,
                         call=call, kind=kind, wpm=ch.decoder.wpm,
                         snr_db=ch.decoder.snr_db + 10 * np.log10(self.stft.enbw_hz / 500.0))
