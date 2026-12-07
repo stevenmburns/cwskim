@@ -54,7 +54,7 @@ def plot(sk: Skimmer, wf: WaterfallRecorder, path: str, title: str = "", text_ro
     f1 = (sk.center_hz + fs / 2) / 1e3
     t1 = len(img) / wf.rows_per_s
 
-    chans = sorted((c for c in sk.channels.values() if c.text.strip()), key=lambda c: c.offset_hz)
+    chans = sorted((c for c in sk.channels.values() if c.text.strip() and not c.junk), key=lambda c: c.offset_hz)
     shown = min(len(chans), text_rows) + (len(chans) > text_rows)
     text_h = 0.2 * max(shown, 2) + 0.3
     fig = plt.figure(figsize=(13, 6.2 + text_h), facecolor="#101418")
