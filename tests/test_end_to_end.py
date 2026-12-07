@@ -1,0 +1,42 @@
+"""The whole skimmer on synthetic bands, with fixed seeds so results are repeatable."""
+import numpy as np
+
+from cwskim import evaluate, synth
+from cwskim.skimmer import Skimmer
+
+
+def test_one_strong_station_decodes_exactly():
+    st = [synth.Station(call="K1ABC", offset_hz=1234.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC",
+                        jitter=0.0, gap_s=1.0, start_s=0.5)]
+    r = evaluate.run(st, fs=48000, seconds=25, seed=3)
+    assert r.found == 1
+    assert r.rows[0]["cer"] < 0.03
+    assert r.spotted == 1 and r.spots == 1
+
+
+def test_busy_band():
+    st = synth.make_stations(14, 0.4 * 48000, seed=1, snr_db=(8, 25))
+    r = evaluate.run(st, fs=48000, seconds=45, seed=1)
+    assert r.found == r.stations
+    assert r.mean_cer < 0.10
+    assert r.recall >= 0.8
+    assert r.precision == 1.0
+
+
+def test_noise_only_gives_no_spots():
+    r = evaluate.run([], fs=48000, seconds=20, seed=5)
+    assert r.spots == 0
+
+
+def test_spot_frequency_and_center():
+    fs = 48000
+    st = [synth.Station(call="W1AW", offset_hz=-3000.0, wpm=22, snr_db=20, text="CQ CQ DE W1AW W1AW K",
+                        jitter=0.0, gap_s=1.0)]
+    iq = synth.render(st, fs, 25, seed=2)
+    sk = Skimmer(fs, 7.030e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    assert [s.call for s in sk.spots] == ["W1AW"]
+    assert abs(sk.spots[0].freq_hz - 7.027e6) < 30
+    assert abs(sk.spots[0].wpm - 22) < 3
+    assert 15 < sk.spots[0].snr_db < 25

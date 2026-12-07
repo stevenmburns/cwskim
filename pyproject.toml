@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cwskim"
+version = "0.1.0"
+description = "A small, readable CW skimmer: finds and decodes every CW signal in a wideband IQ stream"
+readme = "README.md"
+license = "MIT"
+authors = [{name = "Steven Burns"}]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+cwskim = "cwskim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

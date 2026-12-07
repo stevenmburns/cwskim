@@ -1,0 +1,190 @@
+"""Command line.
+
+  cwskim demo                          synthetic band, decode it, score it
+  cwskim sweep                         decode quality against SNR
+  cwskim synth band.wav                write a synthetic band as an IQ WAV (+ truth JSON)
+  cwskim file band.wav --center 14.025e6
+  cwskim hl2 --bands 40,20,15          live from a Hermes-Lite 2, one receiver per band
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+from . import evaluate, sources, synth
+from .skimmer import Channel, Skimmer
+from .spotter import Spot
+
+# Receiver centre per band: the CW segment sits inside +-80 kHz at 192 ksps.
+BAND_CENTERS = {"160": 1.830e6, "80": 3.540e6, "40": 7.040e6, "30": 10.120e6, "20": 14.060e6,
+                "17": 18.090e6, "15": 21.060e6, "12": 24.910e6, "10": 28.060e6}
+
+
+def _printer(call: str, server=None):
+    def on_spot(spot: Spot) -> None:
+        line = spot.format(call)
+        print(line, flush=True)
+        if server:
+            server.send(line)
+    return on_spot
+
+
+def _channel_table(skimmers: list[Skimmer], width: int = 70) -> str:
+    rows = []
+    for sk in skimmers:
+        for ch in sorted(sk.channels.values(), key=lambda c: c.offset_hz):
+            if not ch.decoder.valid:
+                continue
+            text = " ".join(ch.text.split())[-width:]
+            rows.append(f"{(sk.center_hz + ch.offset_hz) / 1e3:9.1f} {ch.decoder.wpm:3.0f} WPM "
+                        f"{ch.decoder.snr_db + 10 * math.log10(sk.stft.enbw_hz / 500):3.0f} dB  {text}")
+    return "\n".join(rows)
+
+
+def cmd_demo(a: argparse.Namespace) -> None:
+    st = synth.make_stations(a.stations, 0.4 * a.fs, seed=a.seed, snr_db=(a.snr_min, a.snr_max))
+    print(f"Synthetic band: {len(st)} stations over {0.4 * a.fs / 1e3:.0f} kHz, SNR {a.snr_min:g} to "
+          f"{a.snr_max:g} dB in 500 Hz, {a.seconds:g} s at {a.fs / 1e3:g} ksps\n")
+    r = evaluate.run(st, a.fs, a.seconds, seed=a.seed)
+    print(f"{'offset':>8} {'call':<9} {'SNR':>4} {'WPM':>4}  {'found':<5} {'CER':>5} {'spot':<5} decoded (last 80 characters)")
+    for row in sorted(r.rows, key=lambda x: x["offset_hz"]):
+        print(f"{row['offset_hz']:8.0f} {row['call']:<9} {row['snr_db']:4.0f} {row['wpm']:4.0f}  "
+              f"{'yes' if row['found'] else 'NO':<5} {100 * row['cer']:4.0f}% "
+              f"{'yes' if row['spotted'] else ('-' if not row['cq'] else 'no'):<5} {row['decoded']}")
+    print("\n" + r.summary())
+
+
+def cmd_sweep(a: argparse.Namespace) -> None:
+    snrs = [float(x) for x in a.snr.split(",")]
+    print(f"{a.stations} stations, {a.seconds:g} s, {a.trials} trials per SNR (SNR in 500 Hz)\n")
+    print(f"{'SNR dB':>6} {'found':>6} {'char err':>9} {'spotted':>8} {'spots right':>12}")
+    for snr, found, cer, rec, prec in evaluate.sweep(snrs, a.stations, a.fs, a.seconds, a.trials):
+        print(f"{snr:6.0f} {found:5.0f}% {cer:8.1f}% {rec:7.0f}% {prec:11.0f}%", flush=True)
+
+
+def cmd_synth(a: argparse.Namespace) -> None:
+    st = synth.make_stations(a.stations, 0.4 * a.fs, seed=a.seed, snr_db=(a.snr_min, a.snr_max))
+    iq = synth.render(st, a.fs, a.seconds, a.seed)
+    synth.write_iq_wav(a.out, iq, int(a.fs))
+    truth = os.path.splitext(a.out)[0] + ".json"
+    with open(truth, "w") as f:
+        json.dump([vars(s) for s in st], f, indent=1)
+    print(f"wrote {a.out} ({len(iq) / a.fs:g} s, {len(st)} stations) and {truth}")
+
+
+def cmd_file(a: argparse.Namespace) -> None:
+    fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
+    server = _server(a)
+    sk = Skimmer(fs, a.center, start_time=os.path.getmtime(a.wav), on_spot=_printer(a.call, server),
+                 all_calls=a.all_calls)
+    t0 = time.time()
+    for b in blocks:
+        sk.process(b)
+    print(f"\n{sk.now:.0f} s of IQ at {fs / 1e3:g} ksps in {time.time() - t0:.1f} s; "
+          f"{len(sk.channels)} channels open, {len(sk.spots)} spots")
+    if a.text:
+        print(_channel_table([sk]))
+
+
+def cmd_hl2(a: argparse.Namespace) -> None:
+    bands = [b.strip() for b in a.bands.split(",")]
+    bad = [b for b in bands if b not in BAND_CENTERS]
+    if bad:
+        sys.exit(f"unknown band {bad}; choose from {', '.join(BAND_CENTERS)}")
+    radios = sources.discover(ip=a.ip)
+    if not radios:
+        sys.exit("No Hermes-Lite 2 answered. Use --ip if it is on another subnet.")
+    r = radios[0]
+    if r["busy"]:
+        sys.exit(f"The HL2 at {r['ip']} is already streaming to another program.")
+    if len(bands) > r["receivers"]:
+        sys.exit(f"{len(bands)} bands but the gateware has {r['receivers']} receivers")
+    print(f"HL2 {r['ip']} gateware {r['gateware']}, {r['receivers']} receivers; bands {', '.join(bands)} m")
+    server = _server(a)
+    on_spot = _printer(a.call, server)
+    skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls) for b in bands]
+    src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
+    src.start()
+    last = time.time()
+    try:
+        for blocks in src:
+            for sk, x in zip(skimmers, blocks):
+                sk.process(x)
+            if a.text and time.time() - last > a.text:
+                last = time.time()
+                print(f"--- {time.strftime('%H:%M:%S')}  dropped {src.dropped}\n{_channel_table(skimmers)}", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        src.stop()
+
+
+def _server(a: argparse.Namespace):
+    if not getattr(a, "telnet", 0):
+        return None
+    from .telnet import SpotServer
+    print(f"spots also on telnet port {a.telnet}")
+    return SpotServer(a.telnet)
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="cwskim", description="A small CW skimmer.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def band_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--stations", type=int, default=14)
+        p.add_argument("--seconds", type=float, default=60)
+        p.add_argument("--fs", type=float, default=48000)
+        p.add_argument("--seed", type=int, default=1)
+        p.add_argument("--snr-min", type=float, default=0)
+        p.add_argument("--snr-max", type=float, default=25)
+
+    def spot_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--call", default="N0CALL", help="your call, shown as the spotter")
+        p.add_argument("--telnet", type=int, default=0, help="also serve spots on this TCP port")
+        p.add_argument("--all-calls", action="store_true", help="spot every repeated call, not only CQs")
+
+    p = sub.add_parser("demo", help="decode a synthetic band and score the result")
+    band_args(p)
+    p.set_defaults(fn=cmd_demo)
+
+    p = sub.add_parser("sweep", help="decode quality against SNR, on synthetic bands")
+    p.add_argument("--snr", default="-4,-2,0,2,4,6,8,12")
+    p.add_argument("--stations", type=int, default=12)
+    p.add_argument("--seconds", type=float, default=45)
+    p.add_argument("--trials", type=int, default=3)
+    p.add_argument("--fs", type=float, default=48000)
+    p.set_defaults(fn=cmd_sweep)
+
+    p = sub.add_parser("synth", help="write a synthetic band to an IQ WAV")
+    p.add_argument("out")
+    band_args(p)
+    p.set_defaults(fn=cmd_synth)
+
+    p = sub.add_parser("file", help="skim an IQ WAV recording")
+    p.add_argument("wav")
+    p.add_argument("--center", type=float, required=True, help="frequency of the recording's centre, Hz")
+    p.add_argument("--swap-iq", action="store_true", help="the recording has Q on the left")
+    p.add_argument("--text", action="store_true", help="print each channel's decoded text at the end")
+    spot_args(p)
+    p.set_defaults(fn=cmd_file)
+
+    p = sub.add_parser("hl2", help="skim live from a Hermes-Lite 2")
+    p.add_argument("--bands", default="40,20", help=f"comma-separated, from {','.join(BAND_CENTERS)}")
+    p.add_argument("--ip", default=None, help="the radio's address (default: broadcast discovery)")
+    p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
+    p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
+    p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")
+    spot_args(p)
+    p.set_defaults(fn=cmd_hl2)
+
+    a = ap.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

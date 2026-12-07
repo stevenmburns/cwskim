@@ -1,0 +1,119 @@
+# cwskim: a small CW skimmer in Python
+
+A CW skimmer listens to a whole stretch of band at once, decodes every Morse
+signal in it, and reports the stations calling CQ as spots. The well-known
+ones (CW Skimmer, the skimmers behind the Reverse Beacon Network) are closed
+source. This one is about 1,300 lines of plain Python and NumPy (plus 200 of
+tests), meant to be
+read as much as run, to show that the basic idea is not hard.
+
+It reads a wideband IQ stream from a WAV recording or live from a
+Hermes-Lite 2, and puts out spots in the usual DX-cluster format, on the
+screen and over telnet:
+
+```
+DX de KK7KNB-#:   14020.6  9A9AMZ       CW  23 dB 31 WPM  CQ     1842Z
+DX de KK7KNB-#:   14023.4  M5WYV        CW  20 dB 16 WPM  CQ     1842Z
+```
+
+## How it works
+
+```
+IQ ─> short-time FFT ─> power per bin, 200 frames/s ─┬─> detector (each second): which bins hold keyed signals?
+                                                      └─> one decoder per signal ─> text ─> call tracker ─> spots
+```
+
+1. **Channelizer** (`channelizer.py`). One FFT per 5 ms frame splits the
+   band into 47 Hz bins. A bin's power over successive frames is the
+   envelope of whatever signal sits in it, so one FFT serves every signal.
+2. **Detector** (`skimmer.py`). Once a second it looks at the last 2.5 s.
+   A bin whose 90th-percentile power is well above the band's noise floor,
+   and well above its own 10th percentile (it switches on and off, so it is
+   keyed, not a carrier), opens a channel. Weaker peaks right next to a much
+   stronger signal are its keying sidebands, not stations.
+3. **Decoder** (`decoder.py`), one per channel.
+   - Thresholds sit between the noise and the signal's recent peak, which
+     follows fading.
+   - Hysteresis turns the envelope into key down and key up.
+   - Very short runs are merged away as glitches.
+   - The marks fall into two groups, dits and dahs. Splitting them gives the
+     speed, which keeps adapting.
+   - Marks and gaps become dots, dashes and letters.
+4. **Spotter** (`spotter.py`).
+   - A call is only spotted once the same channel has decoded it twice
+     within a minute; a single misread letter would otherwise make a wrong
+     ("busted") spot.
+   - Like the Reverse Beacon Network, it only spots stations calling CQ:
+     CQ, TEST or DE before the call, or TEST right after it ("TU K1ABC
+     TEST").
+   - The same call near the same frequency is spotted at most once every
+     ten minutes.
+
+## Try it
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/cwskim demo            # make a synthetic band, skim it, score it
+.venv/bin/cwskim sweep           # decode quality against SNR
+.venv/bin/cwskim synth band.wav  # write a synthetic band as an IQ WAV (and its answers as JSON)
+.venv/bin/cwskim file band.wav --center 14.025e6 --call N0CALL --text
+.venv/bin/cwskim hl2 --bands 40,30,20 --call N0CALL --telnet 7300
+.venv/bin/pytest
+```
+
+`demo` and `sweep` need no radio. `synth.py` builds a band of stations with
+known calls, speeds, keying jitter, sloppy dah ratios, fading and noise. The
+skimmer runs on it, and `evaluate.py` scores what it decoded against the
+truth.
+
+`hl2` talks openHPSDR Protocol 1 to a Hermes-Lite 2, one receiver per band
+(up to 12 with 12-receiver gateware), at 192 ksps by default. It never sets
+MOX, so it cannot transmit. **It hasn't been tried on a radio yet.**
+
+## How well it works
+
+All of these are on synthetic bands. SNR is the key-down power over the noise
+in 500 Hz.
+
+| | Stations found | Character errors | CQers spotted | Spots right | CPU |
+|---|---|---|---|---|---|
+| 14 stations, 0 to 25 dB, 48 ksps, 60 s | 14/14 | 4.1% | 13/13 | 13/13 | 4 s |
+| 40 stations, 6 to 25 dB, 192 ksps, 30 s | 40/40 | 1.2% | 37/37 | 37/37 | 7 s |
+
+Against SNR (12 stations, 40 s, two runs each):
+
+| SNR (500 Hz) | Found | Character errors | CQers spotted | Spots right |
+|---|---|---|---|---|
+| 0 dB | 62% | 55% | 5% | 100% |
+| 2 dB | 96% | 38% | 50% | 100% |
+| 4 dB | 100% | 26% | 55% | 83% |
+| 6 dB | 100% | 14% | 75% | 94% |
+| 8 dB | 100% | 8% | 95% | 100% |
+| 12 dB | 100% | 2% | 95% | 100% |
+
+Signals are found from about 0 to 2 dB, and decode cleanly from about 8 dB.
+Commercial skimmers decode several dB lower. The difference is mostly in step
+3: this decoder makes a hard dot-or-dash decision on every element. Keeping
+soft decisions and choosing the most likely letters (a Viterbi or Bayesian
+decoder, as CW Skimmer does) is the obvious next step, and every other part
+stays the same.
+
+One 192 ksps receiver takes about a quarter of one CPU core. Twelve receivers
+would want the work spread over a few processes.
+
+## Files
+
+| File | What |
+|---|---|
+| `morse.py` | The Morse table and timing |
+| `synth.py` | Synthetic bands with known answers; IQ WAV writer |
+| `channelizer.py` | Short-time FFT: wideband IQ to per-bin envelopes |
+| `decoder.py` | One signal's envelope to text |
+| `spotter.py` | Callsigns in the text to spots; spot format and duplicate filter |
+| `skimmer.py` | Ties it together: detection, channels, decoding, spotting |
+| `evaluate.py` | Scores a run against a synthetic band's answers |
+| `sources.py` | IQ WAV reader, Hermes-Lite 2 Protocol 1 receiver |
+| `telnet.py` | Minimal DX-cluster style spot server |
+| `cli.py` | `cwskim demo / sweep / synth / file / hl2` |
+
+MIT licensed. Written by Steve KK7KNB with Claude Code.

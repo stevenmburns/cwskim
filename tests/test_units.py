@@ -1,0 +1,170 @@
+import struct
+
+import numpy as np
+import pytest
+
+from cwskim import morse, sources, synth
+from cwskim.channelizer import Stft
+from cwskim.decoder import CwDecoder
+from cwskim.evaluate import best_window_cer, edit_distance
+from cwskim.spotter import CallTracker, Spot, SpotFilter, is_call
+
+
+# --- morse ---------------------------------------------------------------------
+
+def test_paris_is_50_units():
+    # PARIS plus its word gap is the standard 50-unit word
+    assert morse.text_units("PARIS") + 7 == 50
+
+
+def test_elements_round_trip():
+    text = "CQ TEST K1ABC 5NN"
+    symbols, words, cur = [], [], ""
+    for down, n in morse.to_elements(text):
+        if down:
+            cur += "." if n == 1 else "-"
+        elif n >= 3:
+            symbols.append(cur)
+            cur = ""
+            if n == 7:
+                words.append("".join(morse.decode_symbol(s) for s in symbols))
+                symbols = []
+    symbols.append(cur)
+    words.append("".join(morse.decode_symbol(s) for s in symbols))
+    assert " ".join(words) == text
+
+
+# --- decoder on a clean envelope ------------------------------------------------
+
+def clean_envelope(text: str, wpm: float, fr: float = 200.0, level: float = 10.0) -> np.ndarray:
+    unit = morse.unit_seconds(wpm) * fr
+    env = [np.zeros(int(4 * unit))]
+    for down, n in morse.to_elements(text):
+        env.append(np.full(int(round(n * unit)), level if down else 0.0))
+    env.append(np.zeros(int(20 * unit)))
+    return np.concatenate(env) + 1.0          # noise floor amplitude about 1
+
+
+@pytest.mark.parametrize("wpm", [12, 20, 28, 40])
+def test_decoder_clean(wpm):
+    text = "CQ TEST K1ABC K1ABC CQ TEST K1ABC K1ABC"
+    env = clean_envelope(text, wpm)
+    d = CwDecoder(200.0)
+    out = "".join(d.feed(env[i:i + 20], noise_rms=1.0 / 0.886) for i in range(0, len(env), 20))
+    words = out.split()
+    # the first character or two can be lost while the speed locks on
+    assert " ".join(words[-6:]) == "CQ TEST K1ABC K1ABC" or " ".join(words[-4:]) == "CQ TEST K1ABC K1ABC"
+    assert abs(d.wpm - wpm) / wpm < 0.12
+
+
+def test_decoder_silent_on_noise():
+    rng = np.random.default_rng(0)
+    noise = np.abs(rng.standard_normal(4000) + 1j * rng.standard_normal(4000)) / np.sqrt(2)
+    d = CwDecoder(200.0)
+    out = "".join(d.feed(noise[i:i + 20], noise_rms=1.0) for i in range(0, len(noise), 20))
+    assert out.strip() == ""
+
+
+# --- channelizer -----------------------------------------------------------------
+
+def test_stft_tone_lands_in_its_bin_and_noise_is_unit():
+    fs = 48000
+    st = Stft(fs)
+    t = np.arange(fs) / fs
+    rng = np.random.default_rng(1)
+    noise = (rng.standard_normal(fs) + 1j * rng.standard_normal(fs)) / np.sqrt(2)
+    p = st.process(noise + 3 * np.exp(2j * np.pi * 1500.0 * t))
+    k = int(np.argmax(p.mean(axis=0)))
+    assert abs(st.bin_offset_hz(k) - 1500) <= st.bin_hz / 2
+    assert 0.9 < np.median(p.mean(axis=0)) < 1.1
+
+
+# --- spotting ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("w,ok", [("K1ABC", True), ("W6UDF", True), ("9A3NPL", True), ("HB9QOH", True),
+                                  ("S50A", True), ("KH6XX/P", True), ("5NN", False), ("599", False),
+                                  ("TEST", False), ("CQ", False), ("E5", False), ("K1", False)])
+def test_is_call(w, ok):
+    assert is_call(w) == ok
+
+
+def test_tracker_spots_cq_after_two():
+    tr = CallTracker()
+    assert tr.add_text("CQ TEST K1ABC ", 0) == []
+    assert tr.add_text("K1ABC ", 1) == [("K1ABC", "CQ")]
+    assert tr.add_text("CQ TEST K1ABC K1ABC ", 10) == []           # reported once
+
+
+def test_tracker_runner_before_test():
+    tr = CallTracker()
+    tr.add_text("TU W1AW TEST TU W1AW TEST ", 0)
+    assert "W1AW" in tr.reported
+
+
+def test_tracker_skips_calls_in_a_qso_unless_asked():
+    text = "OH9EW 5NN 3 N4C OH9EW 5NN 3 N4C "
+    assert CallTracker().add_text(text, 0) == []
+    got = CallTracker(all_calls=True).add_text(text, 0)
+    assert ("OH9EW", "DX") in got and ("N4C", "DX") in got
+
+
+def test_spot_filter():
+    f = SpotFilter(hold_s=600, near_hz=500)
+    s = Spot(0, 14025000, "K1ABC", 10, 25, "CQ")
+    assert f.accept(s)
+    assert not f.accept(Spot(60, 14025200, "K1ABC", 10, 25, "CQ"))      # same place, soon after
+    assert f.accept(Spot(60, 14040000, "K1ABC", 10, 25, "CQ"))          # moved
+    assert f.accept(Spot(700, 14025000, "K1ABC", 10, 25, "CQ"))         # after the hold
+
+
+def test_spot_format():
+    line = Spot(0, 14025300, "K1ABC", 18.2, 26, "CQ").format("KK7KNB")
+    assert line.startswith("DX de KK7KNB-#:")
+    assert "14025.3" in line and "K1ABC" in line and "18 dB" in line and "26 WPM" in line and "0000Z" in line
+
+
+# --- scoring --------------------------------------------------------------------------
+
+def test_edit_distance():
+    assert edit_distance("KITTEN", "SITTING") == 3
+    assert edit_distance("", "ABC") == 3
+
+
+def test_cer_aligns_to_repeating_text():
+    assert best_window_cer("CQ TEST K1ABC", "TEST K1ABC CQ TEST K1") == 0
+    assert best_window_cer("CQ TEST K1ABC", "") == 1.0
+
+
+# --- sources ----------------------------------------------------------------------------
+
+def test_wav_round_trip(tmp_path):
+    rng = np.random.default_rng(2)
+    iq = (rng.standard_normal(4800) + 1j * rng.standard_normal(4800)).astype(np.complex64) * 0.1
+    path = str(tmp_path / "x.wav")
+    synth.write_iq_wav(path, iq, 48000, peak=1.0)
+    fs, blocks = sources.read_iq_wav(path, block_s=0.01)
+    back = np.concatenate(list(blocks))
+    assert fs == 48000
+    assert np.max(np.abs(back - iq)) < 1e-3
+
+
+def test_hl2_packet_parse():
+    nrx = 2
+    step = 6 * nrx + 2
+    nsamp = 504 // step
+
+    def frame(values):
+        body = b""
+        for rx_pairs in values:
+            for i, q in rx_pairs:
+                body += (i & 0xFFFFFF).to_bytes(3, "big") + (q & 0xFFFFFF).to_bytes(3, "big")
+            body += b"\x00\x00"
+        return b"\x7f\x7f\x7f" + bytes(5) + body + bytes(504 - len(body))
+
+    vals = [[(1000 * s + 1, -(1000 * s + 2)), (-5, 7)] for s in range(nsamp)]
+    pkt = b"\xef\xfe\x01\x06" + struct.pack("!I", 0) + frame(vals) + frame(vals)
+    x = sources.parse_packet(pkt, nrx)
+    assert x.shape == (2 * nsamp, nrx)
+    assert x[0, 0] == pytest.approx((1 + 2j) / 2 ** 23)      # Q negated: the HL2 spectrum is mirrored
+    assert x[3, 1] == pytest.approx((-5 - 7j) / 2 ** 23)
+    assert sources.parse_packet(b"\xef\xfe\x01\x07" + bytes(1028), nrx) is None

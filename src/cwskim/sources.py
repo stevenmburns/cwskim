@@ -1,0 +1,201 @@
+"""Where IQ comes from: a WAV recording, or a Hermes-Lite 2 over the network.
+
+Both give blocks of complex samples. The HL2 source talks openHPSDR
+Protocol 1 directly, with one receiver per band, and never sets MOX, so it
+cannot key the transmitter.
+"""
+from __future__ import annotations
+
+import queue
+import select
+import socket
+import struct
+import threading
+import time
+import wave
+from typing import Iterator
+
+import numpy as np
+
+
+# --- WAV ---------------------------------------------------------------------
+
+def read_iq_wav(path: str, block_s: float = 0.1, swap_iq: bool = False) -> tuple[float, Iterator[np.ndarray]]:
+    """Open a two-channel IQ WAV (16, 24 or 32-bit PCM). Returns (sample rate, block iterator)."""
+    w = wave.open(path, "rb")
+    if w.getnchannels() != 2:
+        raise ValueError(f"{path}: need 2 channels (I and Q), found {w.getnchannels()}")
+    fs, width = w.getframerate(), w.getsampwidth()
+
+    def blocks() -> Iterator[np.ndarray]:
+        n = max(1, int(block_s * fs))
+        while True:
+            raw = w.readframes(n)
+            if not raw:
+                break
+            x = _pcm_to_float(raw, width).reshape(-1, 2)
+            i, q = (x[:, 1], x[:, 0]) if swap_iq else (x[:, 0], x[:, 1])
+            yield (i + 1j * q).astype(np.complex64)
+        w.close()
+
+    return float(fs), blocks()
+
+
+def _pcm_to_float(raw: bytes, width: int) -> np.ndarray:
+    if width == 2:
+        return np.frombuffer(raw, "<i2").astype(np.float32) / 32768
+    if width == 4:
+        return np.frombuffer(raw, "<i4").astype(np.float32) / 2 ** 31
+    if width == 3:
+        b = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+        v = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+        v = np.where(v & 0x800000, v - 0x1000000, v)
+        return v.astype(np.float32) / 2 ** 23
+    raise ValueError(f"unsupported sample width {width} bytes")
+
+
+# --- Hermes-Lite 2 -------------------------------------------------------------
+
+RATE_CODES = {48000: 0, 96000: 1, 192000: 2, 384000: 3}
+FREQ_ADDR = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x12, 0x13, 0x14, 0x15, 0x16]
+# N2ADR filter board low-pass bits, chosen from the lowest band in use
+FILTERS = [(2.0e6, 0b0000001), (4.0e6, 0b1000010), (7.5e6, 0b1000100), (14.5e6, 0b1001000),
+           (21.5e6, 0b1010000), (30.0e6, 0b1100000)]
+TX_PACKETS_PER_S = 48000 / 126      # the radio expects this many host packets a second
+
+
+def discover(timeout: float = 1.0, ip: str | None = None) -> list[dict]:
+    """Broadcast (or ask one address) for HL2s; return what answered."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.bind(("", 0))
+    s.sendto(bytes([0xEF, 0xFE, 0x02]) + bytes(60), (ip or "255.255.255.255", 1024))
+    found, end = [], time.monotonic() + timeout
+    while time.monotonic() < end:
+        r, _, _ = select.select([s], [], [], max(0.0, end - time.monotonic()))
+        if not r:
+            break
+        data, addr = s.recvfrom(1500)
+        if len(data) >= 0x16 and data[0] == 0xEF and data[1] == 0xFE:
+            found.append(dict(ip=addr[0], busy=data[2] == 3, gateware=f"{data[9]}.{data[0x15]}",
+                              receivers=data[0x13], board=data[10]))
+    s.close()
+    return found
+
+
+def parse_packet(pkt: bytes, nrx: int) -> np.ndarray | None:
+    """One Protocol 1 data packet (two 512-byte frames) to samples, shape (n, nrx).
+
+    Each sample holds 24-bit I and Q for every receiver, then 2 bytes of
+    microphone audio. Values are scaled to +-1. The HL2's spectrum is
+    mirrored, so Q is negated.
+    """
+    if len(pkt) != 1032 or pkt[:4] != b"\xef\xfe\x01\x06":
+        return None
+    step = 6 * nrx + 2
+    nsamp = 504 // step
+    out = []
+    for f in (pkt[8:520], pkt[520:1032]):
+        if f[:3] != b"\x7f\x7f\x7f":
+            continue
+        b = np.frombuffer(f[8:8 + nsamp * step], np.uint8).reshape(nsamp, step)[:, :6 * nrx]
+        b = b.reshape(nsamp, nrx, 2, 3).astype(np.int32)
+        v = (b[..., 0] << 16) | (b[..., 1] << 8) | b[..., 2]
+        v = np.where(v & 0x800000, v - 0x1000000, v).astype(np.float32) / 2 ** 23
+        out.append(v[..., 0] - 1j * v[..., 1])
+    return np.concatenate(out).astype(np.complex64) if out else None
+
+
+class HL2Source:
+    """Stream several receivers from an HL2, one frequency each.
+
+    Iterating gives lists of arrays, one per receiver, about block_s long.
+    """
+
+    def __init__(self, ip: str, freqs_hz: list[float], rate: int = 192000, lna_db: int = 20,
+                 block_s: float = 0.1):
+        if rate not in RATE_CODES:
+            raise ValueError(f"rate must be one of {sorted(RATE_CODES)}")
+        if not 1 <= len(freqs_hz) <= len(FREQ_ADDR):
+            raise ValueError("1 to 12 receivers")
+        if not -12 <= lna_db <= 48:
+            raise ValueError("LNA gain is -12 to 48 dB")
+        self.ip, self.freqs, self.rate, self.nrx = ip, list(freqs_hz), rate, len(freqs_hz)
+        self.block = int(block_s * rate)
+        lpf = next((bits for top, bits in FILTERS if min(freqs_hz) <= top), FILTERS[-1][1])
+        self.regs = {
+            # C1 rate, C2 open-collector (filter) bits, C4 receivers - 1 and duplex. C0 bit 0 (MOX) stays 0.
+            0x00: bytes([RATE_CODES[rate], lpf << 1, 0, ((self.nrx - 1) << 3) | 0x04]),
+            0x01: struct.pack("!I", int(freqs_hz[0])),          # TX frequency; never transmitted
+            0x0A: bytes([0, 0, 0, 0x40 | (lna_db + 12)]),
+        }
+        for k, f in enumerate(freqs_hz):
+            self.regs[FREQ_ADDR[k]] = struct.pack("!I", int(round(f)))
+        self.cycle = [a for a in sorted(self.regs) if a != 0x00]
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+        self.sock.bind(("", 0))
+        self.seq = 0
+        self.dropped = 0
+        self.q: queue.Queue = queue.Queue(maxsize=200)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _frame(self, addr: int) -> bytes:
+        return bytes([0x7F, 0x7F, 0x7F, addr << 1]) + self.regs[addr] + bytes(504)
+
+    def _send(self) -> None:
+        addr = self.cycle[self.seq % len(self.cycle)]
+        pkt = struct.pack("!BBBBI", 0xEF, 0xFE, 0x01, 0x02, self.seq) + self._frame(0x00) + self._frame(addr)
+        self.sock.sendto(pkt, (self.ip, 1024))
+        self.seq += 1
+
+    def start(self) -> None:
+        for _ in range(2 * len(self.cycle)):       # load every register before streaming
+            self._send()
+        self.sock.sendto(bytes([0xEF, 0xFE, 0x04, 0x01]) + bytes(60), (self.ip, 1024))
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        self.sock.sendto(bytes([0xEF, 0xFE, 0x04, 0x00]) + bytes(60), (self.ip, 1024))
+        self.sock.close()
+
+    def _run(self) -> None:
+        parts: list[np.ndarray] = []
+        have, last_seq, sent, t0 = 0, None, 0, time.monotonic()
+        while not self._stop.is_set():
+            now = time.monotonic() - t0
+            while sent < now * TX_PACKETS_PER_S:
+                self._send()
+                sent += 1
+            r, _, _ = select.select([self.sock], [], [], 0.002)
+            if not r:
+                continue
+            pkt, _ = self.sock.recvfrom(2048)
+            x = parse_packet(pkt, self.nrx)
+            if x is None:
+                continue
+            seq = struct.unpack("!I", pkt[4:8])[0]
+            if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
+                self.dropped += 1
+            last_seq = seq
+            parts.append(x)
+            have += len(x)
+            if have >= self.block:
+                x = np.concatenate(parts).astype(np.complex64)
+                parts, have = [], 0
+                try:
+                    self.q.put_nowait([x[:, k] for k in range(self.nrx)])
+                except queue.Full:
+                    self.dropped += 1
+
+    def __iter__(self) -> Iterator[list[np.ndarray]]:
+        while not self._stop.is_set():
+            try:
+                yield self.q.get(timeout=1.0)
+            except queue.Empty:
+                continue
