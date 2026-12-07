@@ -39,8 +39,9 @@ FRAGMENT_STOP = NOT_CALLS | {"DX", "K", "KN", "BK", "SK", "AR", "UR", "ES", "FB"
 
 
 def is_fragment(word: str) -> bool:
-    """A short piece that may be part of a split call: "K", "T8", "M", "JM7"."""
-    return len(word) <= 3 and word.isalnum() and word not in FRAGMENT_STOP
+    """A short piece that may be part of a split call: "K", "T8", "M", "JM7", "VE6C" (of
+    "VE6C TJ"), "6RUN" (of "N 6RUN")."""
+    return len(word) <= 4 and word.isalnum() and word not in FRAGMENT_STOP
 
 
 def is_joined_call(word: str) -> bool:
@@ -93,10 +94,11 @@ class CallTracker:
         self.window_s = window_s
         self.all_calls = all_calls
         self.partial = ""
-        self.words: collections.deque[str] = collections.deque(maxlen=6)
+        self.words: collections.deque[str] = collections.deque(maxlen=10)
         self.seen: dict[str, list[float]] = collections.defaultdict(list)
         self.cq_context: set[str] = set()
         self.reported: set[str] = set()
+        self.worked: set[str] = set()                # calls given a report (5NN): being worked, not calling
         self.run: list[tuple[str, bool]] = []        # fragments of a split call, with their context
 
     def add_text(self, text: str, now: float) -> list[tuple[str, str]]:
@@ -128,6 +130,8 @@ class CallTracker:
         else:
             self._end_run(now)
         prev = self.words[-1] if self.words else ""
+        if word in ("5NN", "599") and is_call(prev):
+            self.worked.add(prev)            # "JA1SKE 5NN": the runner sending JA1SKE his report
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):
@@ -140,15 +144,17 @@ class CallTracker:
     def _context(self) -> bool:
         """Is a call arriving now in calling position? After CQ, TEST or QRZ, a call
         within a few words is the caller. After DE, a call within the next three words
-        is the sender, unless the over ended first (K, CQ): in "VK2BJ DE KT5E K VK2BJ"
-        the DE before VK2BJ belongs to the previous over. "DE N7A N7MEB": a
-        miscopy right after DE doesn't hide the call after it."""
-        recent = list(self.words)[-4:]
-        if any(w.startswith(CQ_WORDS) or w == "QRZ" for w in recent):
+        is the sender, if CQ, TEST or QRZ came shortly before the DE and the over
+        didn't end first: "CQ CN PO DE N7A N7MEB" (a miscopy right after DE doesn't
+        hide the call after it). DE alone isn't enough: in a QSO ("KT5E DE VK2BJ",
+        "K*YZ DE W5ZR") the sender is a station being worked, not one calling."""
+        words = list(self.words)
+        if any(w.startswith(CQ_WORDS) or w == "QRZ" for w in words[-4:]):
             return True
-        for w in reversed(recent[-3:]):
+        for i in range(len(words) - 1, max(-1, len(words) - 4), -1):
+            w = words[i]
             if w == "DE":
-                return True
+                return any(x.startswith(CQ_WORDS) or x == "QRZ" for x in words[max(0, i - 4):i])
             if w in ("K", "KN", "BK") or w.startswith(CQ_WORDS):
                 return False
         return False
@@ -196,6 +202,8 @@ class CallTracker:
             del self.pending[call]
             rivals = [c for c in self.seen if c != call and similar(c, call) and self._count(c, now)]
             if any(self._beats(r, call, now) for r in rivals):
+                continue
+            if call in self.worked and not self.all_calls:
                 continue
             # part of a longer call that also qualified here: T8M in KT8M, KE2B in KE2BVB
             if any(call in c and c != call and (self._count(c, now) >= self.repeats or c in self.reported)

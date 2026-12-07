@@ -240,9 +240,22 @@ def test_longer_variant_wins_even_with_fewer_decodes():
 
 
 def test_qso_partner_after_an_earlier_de_is_not_cq():
-    # "VK2BJ DE KT5E K" repeated: the DE before VK2BJ belongs to the previous over
-    got = CallTracker(hold_s=0).add_text("VK2BJ DE KT5E K VK2BJ DE KT5E K VK2BJ DE KT5E K ", 0)
-    assert ("VK2BJ", "CQ") not in got and ("KT5E", "CQ") in got
+    # "VK2BJ DE KT5E K" repeated: the DE before VK2BJ belongs to the previous over, and
+    # DE alone (no CQ before it) is a QSO, so neither station is spotted as calling
+    assert spots_from("VK2BJ DE KT5E K VK2BJ DE KT5E K VK2BJ DE KT5E K ") == set()
+    assert spots_from("KT5E KT5E KT5E DE VK2 BJ VK2 B K DE VK2B J FB GM ") == set()
+    assert spots_from("CQ DX DE KT5E KT5E K CQ DX DE KT5E K ") == {"KT5E"}
+
+
+def test_call_given_a_report_is_being_worked():
+    # W1AW/7's pile-up channel at 14058: "JA1SKE 5NN" is W1AW/7 working JA1SKE
+    assert "JA1SKE" not in spots_from("D E JA O S K E JA * S K E N K JA1SKE ? QE E QSR D E JA1SKE 5NN MT TU "
+                                      "CQ DE JA1SKE JA1SKE 5NN TU ")
+
+
+def test_four_character_piece_of_a_split_call():
+    assert spots_from("CQ CQ CQ DE VE6 C TJ VE6C TJ K ") == {"VE6CTJ"}
+    assert "N6RUN" in spots_from("CQ N6RUN EE NE DE N 6RUN E R CQ DE N 6RUN K ")
 
 
 def test_recording_start_from_the_file_name(tmp_path):
