@@ -34,12 +34,12 @@ def free_port() -> int:
 
 def test_web_view_streams_rows_channels_and_spots():
     from cwskim.skimmer import Skimmer
-    from cwskim.web import WebView
+    from cwskim.web import WebView, band_info
     fs = 48000
     sk = Skimmer(fs, 7.03e6, start_time=0)
     port = free_port()
-    view = WebView(port, [("40 m", sk)], spotter="KK7KNB", host="127.0.0.1")
-    sk.on_frames = view.frames(0)
+    view = WebView(port, [band_info("40 m", sk)], spotter="KK7KNB", host="127.0.0.1")
+    sk.on_frames = view.attach(0, sk)
     sk.on_spot = view.spot
     try:
         page = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
@@ -50,7 +50,7 @@ def test_web_view_streams_rows_channels_and_spots():
         iq = synth.render(stations(), fs, 15, seed=1)
         for i in range(0, len(iq), 4800):
             sk.process(iq[i:i + 4800])
-            view._last_chan = 0                     # let tick() send every block
+            view._last_tick = 0                     # let tick() send every block
             view.tick()
         kinds, spot_calls = set(), set()
         for _ in range(400):

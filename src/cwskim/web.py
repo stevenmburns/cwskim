@@ -5,9 +5,9 @@ Standard library only. The page gets its data as Server-Sent Events from
 /events: an `init` message with the bands, then waterfall rows (5 a second
 per band, one byte per pixel), channel lists (once a second) and spots.
 
-    WebView(port, [("40 m", skimmer40), ("20 m", skimmer20)])
-    ... call view.frames(i) as each skimmer's on_frames, view.spot as on_spot,
-    and view.tick() from the main loop.
+The server only needs band metadata and those three kinds of message, so the
+skimmers can run in this process (`attach` and `tick`) or in worker processes
+that send rows (`RowMaker`), channel lists (`channel_rows`) and spots back.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable
 
 import numpy as np
 
@@ -29,16 +30,52 @@ WIDTH = 1024                    # waterfall pixels across, per band
 ROWS_PER_S = 5
 
 
+# --- band side: runs wherever the Skimmer runs ----------------------------------
+
+class RowMaker:
+    """An on_frames hook that turns FFT frames into waterfall rows of WIDTH bytes."""
+
+    def __init__(self, sk: Skimmer, emit: Callable[[bytes], None]):
+        self.sk = sk
+        self.emit = emit
+        self.k = max(1, int(round(sk.stft.frame_rate / ROWS_PER_S)))
+        self.acc: list[np.ndarray] = []
+
+    def __call__(self, p: np.ndarray) -> None:
+        self.acc.append(p)
+        x = np.concatenate(self.acc)
+        full = len(x) // self.k * self.k
+        for row in x[:full].reshape(-1, self.k, x.shape[1]).mean(axis=1):
+            db = 10 * np.log10(np.maximum(pool_bins(row, WIDTH), 1e-12) / max(self.sk.noise_power, 1e-12))
+            self.emit(np.clip((db + 3) * (255 / 38), 0, 255).astype(np.uint8).tobytes())
+        self.acc = [x[full:]]
+
+
+def channel_rows(sk: Skimmer, width: int = 70) -> list[list]:
+    """[freq kHz, WPM, SNR in 500 Hz, call, recent text] for each channel worth showing."""
+    enbw = 10 * math.log10(sk.stft.enbw_hz / 500)
+    return [[round((sk.center_hz + c.offset_hz) / 1e3, 2), round(c.decoder.wpm), round(c.decoder.snr_db + enbw),
+             c.call, " ".join(c.text.split())[-width:]]
+            for c in sorted(sk.channels.values(), key=lambda c: c.offset_hz)
+            if c.decoder.valid and not c.junk and c.text.strip()]
+
+
+def band_info(name: str, sk: Skimmer) -> dict:
+    return {"name": name, "center": sk.center_hz, "fs": sk.stft.fs}
+
+
+# --- server side ------------------------------------------------------------------
+
 class WebView:
-    def __init__(self, port: int, bands: list[tuple[str, Skimmer]], spotter: str = "N0CALL",
-                 host: str = "0.0.0.0"):
+    def __init__(self, port: int, bands: list[dict], spotter: str = "N0CALL", host: str = "0.0.0.0"):
+        """bands: [{"name", "center", "fs"}, ...] in receiver order."""
         self.bands = bands
         self.spotter = spotter
         self.clients: list[queue.Queue] = []
         self.lock = threading.Lock()
         self.recent_spots: list[dict] = []
-        self._acc = [[] for _ in bands]
-        self._last_chan = 0.0
+        self._local: list[tuple[int, Skimmer]] = []
+        self._last_tick = 0.0
         view = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -66,11 +103,10 @@ class WebView:
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
-    # --- client side -------------------------------------------------------
     def _init_msg(self) -> dict:
-        return {"t": "init", "spotter": self.spotter, "bands": [
-            {"name": name, "center": sk.center_hz, "fs": sk.stft.fs, "width": WIDTH, "rows_per_s": ROWS_PER_S}
-            for name, sk in self.bands], "spots": self.recent_spots[-30:]}
+        return {"t": "init", "spotter": self.spotter,
+                "bands": [{**b, "width": WIDTH, "rows_per_s": ROWS_PER_S} for b in self.bands],
+                "spots": self.recent_spots[-30:]}
 
     def _stream(self, out) -> None:
         q: queue.Queue = queue.Queue(maxsize=400)
@@ -84,7 +120,7 @@ class WebView:
                     msg = q.get(timeout=15)
                 except queue.Empty:
                     msg = ": keepalive"
-                out.write((msg if msg.startswith(":") else f"data: {msg}") .encode() + b"\n\n")
+                out.write((msg if msg.startswith(":") else f"data: {msg}").encode() + b"\n\n")
                 out.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -101,23 +137,12 @@ class WebView:
                 except queue.Full:            # a slow client misses rows rather than holding everyone up
                     pass
 
-    # --- skimmer side --------------------------------------------------------
-    def frames(self, i: int):
-        """An on_frames callback for band i."""
-        sk = self.bands[i][1]
-        k = max(1, int(round(sk.stft.frame_rate / ROWS_PER_S)))
+    # --- what bands send ----------------------------------------------------------
+    def row(self, i: int, px: bytes) -> None:
+        self._send({"t": "row", "b": i, "d": base64.b64encode(px).decode()})
 
-        def on_frames(p: np.ndarray) -> None:
-            acc = self._acc[i]
-            acc.append(p)
-            x = np.concatenate(acc)
-            full = len(x) // k * k
-            for row in x[:full].reshape(-1, k, x.shape[1]).mean(axis=1):
-                db = 10 * np.log10(np.maximum(pool_bins(row, WIDTH), 1e-12) / max(sk.noise_power, 1e-12))
-                px = np.clip((db + 3) * (255 / 38), 0, 255).astype(np.uint8)
-                self._send({"t": "row", "b": i, "d": base64.b64encode(px.tobytes()).decode()})
-            self._acc[i] = [x[full:]]
-        return on_frames
+    def channels(self, i: int, rows: list[list]) -> None:
+        self._send({"t": "chan", "b": i, "ch": rows})
 
     def spot(self, s: Spot) -> None:
         d = {"freq": round(s.freq_hz / 1e3, 1), "call": s.call, "snr": round(s.snr_db), "wpm": round(s.wpm),
@@ -125,18 +150,19 @@ class WebView:
         self.recent_spots = (self.recent_spots + [d])[-100:]
         self._send({"t": "spot", **d})
 
+    # --- skimmers in this process ----------------------------------------------
+    def attach(self, i: int, sk: Skimmer) -> Callable[[np.ndarray], None]:
+        """Return an on_frames hook for band i's skimmer; tick() then sends its channels."""
+        self._local.append((i, sk))
+        return RowMaker(sk, lambda px: self.row(i, px))
+
     def tick(self) -> None:
-        """Send each band's channel list, at most once a second."""
-        if time.monotonic() - self._last_chan < 1.0:
+        """Send the attached skimmers' channel lists, at most once a second."""
+        if time.monotonic() - self._last_tick < 1.0:
             return
-        self._last_chan = time.monotonic()
-        for i, (_, sk) in enumerate(self.bands):
-            enbw = 10 * math.log10(sk.stft.enbw_hz / 500)
-            chans = [[round((sk.center_hz + c.offset_hz) / 1e3, 2), round(c.decoder.wpm), round(c.decoder.snr_db + enbw),
-                      c.call, " ".join(c.text.split())[-70:]]
-                     for c in sorted(sk.channels.values(), key=lambda c: c.offset_hz)
-                     if c.decoder.valid and not c.junk and c.text.strip()]
-            self._send({"t": "chan", "b": i, "ch": chans})
+        self._last_tick = time.monotonic()
+        for i, sk in self._local:
+            self.channels(i, channel_rows(sk))
 
     def close(self) -> None:
         self.httpd.shutdown()

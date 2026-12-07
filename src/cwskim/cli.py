@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -22,6 +21,7 @@ import time
 
 from . import bandplan, evaluate, sources, synth
 from .skimmer import Channel, Skimmer
+from .web import channel_rows
 from .spotter import Spot
 
 # Receiver centre per band: the CW segment sits inside +-80 kHz at 192 ksps.
@@ -44,10 +44,10 @@ def _web(a: argparse.Namespace, bands: list[tuple[str, Skimmer]]):
     """Start the browser view and hook it to the skimmers; None without --web."""
     if not getattr(a, "web", 0):
         return None
-    from .web import WebView
-    view = WebView(a.web, bands, spotter=getattr(a, "call", "N0CALL"))
+    from .web import WebView, band_info
+    view = WebView(a.web, [band_info(name, sk) for name, sk in bands], spotter=getattr(a, "call", "N0CALL"))
     for i, (_, sk) in enumerate(bands):
-        sk.on_frames = _chain(sk.on_frames, view.frames(i))
+        sk.on_frames = _chain(sk.on_frames, view.attach(i, sk))
         sk.on_spot = _printer(getattr(a, "call", "N0CALL"), getattr(a, "_telnet_server", None), view)
     print(f"live view: http://localhost:{a.web}/  (or this computer's address)", flush=True)
     return view
@@ -74,16 +74,9 @@ def _paced(blocks, fs: float):
         yield b
 
 
-def _channel_table(skimmers: list[Skimmer], width: int = 70) -> str:
-    rows = []
-    for sk in skimmers:
-        for ch in sorted(sk.channels.values(), key=lambda c: c.offset_hz):
-            if not ch.decoder.valid or ch.junk:
-                continue
-            text = " ".join(ch.text.split())[-width:]
-            rows.append(f"{(sk.center_hz + ch.offset_hz) / 1e3:9.1f} {ch.decoder.wpm:3.0f} WPM "
-                        f"{ch.decoder.snr_db + 10 * math.log10(sk.stft.enbw_hz / 500):3.0f} dB  {text}")
-    return "\n".join(rows)
+def _channel_table(rows: list[list]) -> str:
+    """Rows as made by web.channel_rows: freq kHz, WPM, SNR, call, text."""
+    return "\n".join(f"{f:9.1f} {wpm:3.0f} WPM {snr:3.0f} dB  {text}" for f, wpm, snr, _, text in rows)
 
 
 def cmd_demo(a: argparse.Namespace) -> None:
@@ -174,7 +167,7 @@ def cmd_file(a: argparse.Namespace) -> None:
           f"{len(sk.channels)} channels open ({sum(c.junk for c in sk.channels.values())} judged not CW), "
           f"{len(sk.spots)} spots")
     if a.text:
-        print(_channel_table([sk]))
+        print(_channel_table(channel_rows(sk)))
     if a.plot:
         from .plot import plot
         plot(sk, wf, a.plot, os.path.basename(a.wav))
@@ -196,12 +189,19 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         sys.exit(f"{len(bands)} bands but the gateware has {r['receivers']} receivers")
     print(f"HL2 {r['ip']} gateware {r['gateware']}, {r['receivers']} receivers; bands {', '.join(bands)} m")
     a._telnet_server = server = _server(a)
-    on_spot = _printer(a.call, server)
-    skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls, exclude=_exclude(a))
-                for b in bands]
+    from .parallel import BandConfig, ParallelSkimmer
+    configs = [BandConfig(f"{b} m", float(a.rate), BAND_CENTERS[b], all_calls=a.all_calls, exclude=_exclude(a),
+                          rows=bool(a.web)) for b in bands]
     for b in bands:
         _say_excluded(a, BAND_CENTERS[b], a.rate)
-    view = _web(a, [(f"{b} m", sk) for b, sk in zip(bands, skimmers)])
+    view = None
+    if a.web:
+        from .web import WebView
+        view = WebView(a.web, [{"name": c.name, "center": c.center_hz, "fs": c.fs} for c in configs], spotter=a.call)
+        print(f"live view: http://localhost:{a.web}/  (or this computer's address)", flush=True)
+    # One worker process per band: the bands share nothing, and one process would use one core.
+    par = ParallelSkimmer(configs, on_spot=_printer(a.call, server, view),
+                          on_row=view.row if view else None, on_channels=view.channels if view else None)
     src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
     recorders = []
     if a.record:
@@ -212,25 +212,32 @@ def cmd_hl2(a: argparse.Namespace) -> None:
             recorders.append(sources.IqRecorder(path, a.rate))
             print(f"recording {path}")
     src.start()
-    last = time.time()
+    last = last_warn = time.time()
     try:
         for blocks in src:
-            for sk, x in zip(skimmers, blocks):
-                sk.process(x)
+            par.feed(blocks)
             for rec, x in zip(recorders, blocks):
                 rec.write(x)
-            if view:
-                view.tick()
-            if a.text and time.time() - last > a.text:
-                last = time.time()
-                print(f"--- {time.strftime('%H:%M:%S')}  dropped {src.dropped}\n{_channel_table(skimmers)}", flush=True)
+            par.poll()
+            now = time.time()
+            if a.text and now - last > a.text:
+                last = now
+                rows = [row for b in par.bands for row in b.channels]
+                print(f"--- {time.strftime('%H:%M:%S')}  radio dropped {src.dropped}  |  {par.status()}\n"
+                      f"{_channel_table(rows)}", flush=True)
+            slow = [b for b in par.bands if b.behind_s > 3.0]
+            if slow and now - last_warn > 30:
+                last_warn = now
+                print(f"falling behind real time ({par.status()}): fewer bands or a lower --rate would keep up",
+                      flush=True)
     except KeyboardInterrupt:
         pass
     finally:
         src.stop()
         for rec in recorders:
             rec.close()
-        print(f"stopped; {sum(len(sk.spots) for sk in skimmers)} spots, {src.dropped} dropped blocks or packets")
+        par.close()
+        print(f"stopped; {sum(b.spots for b in par.bands)} spots, radio dropped {src.dropped}; {par.status()}")
 
 
 def _exclude(a: argparse.Namespace):

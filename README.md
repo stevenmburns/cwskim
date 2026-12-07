@@ -126,8 +126,16 @@ soft decisions and choosing the most likely letters (a Viterbi or Bayesian
 decoder, as CW Skimmer does) is the obvious next step, and every other part
 stays the same.
 
-One 192 ksps receiver takes about a quarter of one CPU core. Twelve receivers
-would want the work spread over a few processes.
+`hl2` runs each band in its own worker process (`parallel.py`): the bands
+share nothing, and Python runs one thread of Python code at a time, so one
+process would use one core however many the machine has. The main process
+keeps the radio and the recording, and hands each band's blocks to its
+worker over a bounded queue. If a worker falls behind, only that band's
+blocks are dropped. The `--text` header shows how far each band is behind
+real time, and a warning appears if any band falls more than 3 s behind.
+On an 8-core machine, four 96 ksps bands ran 2.6 times faster than in one
+process, with the same spots. On a 4-core Intel N150, one band at 96 ksps
+takes about half a core and one at 192 ksps about a whole core.
 
 ## Files
 
@@ -145,6 +153,7 @@ would want the work spread over a few processes.
 | `telnet.py` | Minimal DX-cluster style spot server |
 | `plot.py` | Waterfall picture of a run |
 | `web.py` | Live browser view: waterfall, calls, decoded text, spots |
+| `parallel.py` | One worker process per band for `hl2` |
 | `cli.py` | `cwskim demo / sweep / synth / file / hl2` |
 
 MIT licensed. Written by Steve KK7KNB with Claude Code.
