@@ -35,6 +35,21 @@ def similar(a: str, b: str) -> bool:
     return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
 
 
+FRAGMENT_STOP = NOT_CALLS | {"DX", "K", "KN", "BK", "SK", "AR", "UR", "ES", "FB", "EE", "73", "599", "QRL", "QSL"}
+
+
+def is_fragment(word: str) -> bool:
+    """A short piece that may be part of a split call: "K", "T8", "M", "JM7"."""
+    return len(word) <= 3 and word.isalnum() and word not in FRAGMENT_STOP
+
+
+def is_joined_call(word: str) -> bool:
+    """A call rebuilt from fragments. Stricter than is_call: at most three letters
+    after the last digit, so a trailing fragment isn't swallowed ("N 8 H N N" is
+    N8HN, then N)."""
+    return is_call(word) and "/" not in word and len(word) - len(word.rstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) <= 3
+
+
 def is_call(word: str) -> bool:
     if word in NOT_CALLS or len(word) < 3 or len(word) > 12:
         return False
@@ -82,6 +97,7 @@ class CallTracker:
         self.seen: dict[str, list[float]] = collections.defaultdict(list)
         self.cq_context: set[str] = set()
         self.reported: set[str] = set()
+        self.run: list[tuple[str, bool]] = []        # fragments of a split call, with their context
 
     def add_text(self, text: str, now: float) -> list[tuple[str, str]]:
         """Add decoded text; return (call, kind) for calls that just qualified."""
@@ -96,34 +112,78 @@ class CallTracker:
         return found
 
     def _word(self, word: str, now: float) -> list[tuple[str, str]]:
-        prev = self.words[-1] if self.words else ""
-        # A slightly long gap inside a call splits it ("N6 HU"). If neither piece is a call
-        # but the two together are, take the joined call in place of this piece.
-        joined = prev + word
-        if prev and not is_call(prev) and not is_call(word) and not prev.startswith(CQ_WORDS) \
-                and prev not in ("DE", "QRZ") and is_call(joined):
+        if word == "E" and self.words and self.words[-1] == "D":     # "D E": a slow DE
             self.words.pop()
-            prev = self.words[-1] if self.words else ""
-            word = joined
+            if self.run and self.run[-1][0] == "D":
+                self.run.pop()
+            word = "DE"
+        # Operators often leave a gap inside a call ("DE K T8 M", "K E2 B V B"), so the
+        # decoder splits it. Collect runs of short fragments; when a run ends, rebuild
+        # the calls in it. A lone K ends an over, so it starts a new run.
+        if word == "K":
+            self._end_run(now)
+            self.run = [(word, self._context())]
+        elif is_fragment(word):
+            self.run.append((word, self._context()))
+        else:
+            self._end_run(now)
+        prev = self.words[-1] if self.words else ""
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):
-            self.seen[word] = [t for t in self.seen[word] if now - t < self.window_s] + [now]
-            recent = list(self.words)[-4:]
-            # After CQ, TEST or QRZ, a call within a few words is the caller. After DE only the
-            # call right after it (or its repeat) is the sender: in "VK2BJ DE KT5E K VK2BJ DE"
-            # the DE before VK2BJ belongs to the previous over.
-            after_de = bool(recent) and (recent[-1] == "DE" or (len(recent) >= 2 and recent[-2] == "DE"
-                                                                and recent[-1] == word))
-            if after_de or any(w.startswith(CQ_WORDS) or w == "QRZ" for w in recent):
-                self.cq_context.add(word)
+            self._saw(word, self._context(), now)
         self.words.append(word)
-        for call in (word, prev):
-            if not is_call(call) or len(self.seen[call]) < self.repeats:
-                continue
-            if call in self.cq_context or self.all_calls:
-                self.pending.setdefault(call, now)
+        if is_call(prev):
+            self._qualify(prev, now)
         return self.due(now)
+
+    def _context(self) -> bool:
+        """Is a call arriving now in calling position? After CQ, TEST or QRZ, a call
+        within a few words is the caller. After DE, a call within the next three words
+        is the sender, unless the over ended first (K, CQ): in "VK2BJ DE KT5E K VK2BJ"
+        the DE before VK2BJ belongs to the previous over. "DE N7A N7MEB": a
+        miscopy right after DE doesn't hide the call after it."""
+        recent = list(self.words)[-4:]
+        if any(w.startswith(CQ_WORDS) or w == "QRZ" for w in recent):
+            return True
+        for w in reversed(recent[-3:]):
+            if w == "DE":
+                return True
+            if w in ("K", "KN", "BK") or w.startswith(CQ_WORDS):
+                return False
+        return False
+
+    def _saw(self, call: str, context: bool, now: float) -> None:
+        self.seen[call] = [t for t in self.seen[call] if now - t < self.window_s] + [now]
+        if context:
+            self.cq_context.add(call)
+        self._qualify(call, now)
+
+    def _qualify(self, call: str, now: float) -> None:
+        if len(self.seen[call]) >= self.repeats and (call in self.cq_context or self.all_calls):
+            self.pending.setdefault(call, now)
+
+    def _end_run(self, now: float) -> None:
+        """Rebuild split calls from the run of fragments just ended: from each
+        point, the longest join of two or more fragments that makes a call, but one
+        that is copied again later in the run first ("N 8 H N N 8 H N" is N8HN twice,
+        not N8HNN)."""
+        run, self.run = self.run, []
+        i = 0
+        while i < len(run):
+            best = again = 0
+            for j in range(i + 2, min(len(run), i + 6) + 1):
+                joined = "".join(w for w, _ in run[i:j])
+                if len(joined) <= 7 and is_joined_call(joined):
+                    best = j
+                    if joined in "".join(w for w, _ in run[j:]):
+                        again = j
+            best = again or best
+            if best:
+                self._saw("".join(w for w, _ in run[i:best]), run[i][1], now)
+                i = best
+            else:
+                i += 1
 
     def due(self, now: float, flush: bool = False) -> list[tuple[str, str]]:
         """Calls whose hold time is over (all pending calls with flush, at the end of a
@@ -135,13 +195,22 @@ class CallTracker:
                 continue
             del self.pending[call]
             rivals = [c for c in self.seen if c != call and similar(c, call) and self._count(c, now)]
-            if any(self._beats(r, call, now) for r in rivals) or any(similar(call, r) for r in self.reported):
+            if any(self._beats(r, call, now) for r in rivals):
+                continue
+            # part of a longer call that also qualified here: T8M in KT8M, KE2B in KE2BVB
+            if any(call in c and c != call and (self._count(c, now) >= self.repeats or c in self.reported)
+                   for c in self.seen):
+                continue
+            # a variant of a call already spotted here, unless it is one character longer:
+            # then it is the fuller copy (K1M was spotted before K1RM was ever copied whole)
+            if any(similar(call, r) and len(call) != len(r) + 1 for r in self.reported):
                 continue
             self.reported.add(call)
             found.append((call, "CQ" if call in self.cq_context else "DX"))
         return found
 
     def flush(self, now: float) -> list[tuple[str, str]]:
+        self._end_run(now)
         return self.due(now, flush=True)
 
     def _count(self, c: str, now: float) -> int:
@@ -173,7 +242,7 @@ class SpotFilter:
             self.last[spot.call] = recent
             return False
         for other, seen in self.last.items():       # a misread of a station already spotted here
-            if other != spot.call and similar(other, spot.call) and any(
+            if other != spot.call and similar(other, spot.call) and len(spot.call) != len(other) + 1 and any(
                     spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
                 return False
         self.last[spot.call] = recent + [(spot.time, spot.freq_hz)]

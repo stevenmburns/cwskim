@@ -51,6 +51,7 @@ class BandState:
 def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
     """One band: feed blocks to a Skimmer, report spots, snapshots and rows."""
     import signal
+
     from .skimmer import Skimmer
     from .web import RowMaker, channel_rows
 

@@ -19,7 +19,7 @@ import numpy as np
 from .bandplan import digital_windows
 from .channelizer import Stft
 from .decoder import CwDecoder
-from .spotter import CallTracker, Spot, SpotFilter
+from .spotter import CallTracker, Spot, SpotFilter, is_call
 
 
 @dataclasses.dataclass
@@ -51,6 +51,9 @@ def looks_like_junk(text: str, wpm: float) -> bool:
     """
     if wpm >= MAX_PLAUSIBLE_WPM:
         return True
+    words = text[-120:].split()
+    if any(words.count(w) >= 2 for w in set(words) if is_call(w)):
+        return False                      # a call copied cleanly twice is CW, whatever the QRM did
     recent = [c for c in text[-120:] if c != " "]
     if len(recent) >= 8 and sum(c in "ET" for c in recent) / len(recent) >= 0.8:
         return True                       # slow on/off with no structure: "T T T TT"
