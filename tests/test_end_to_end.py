@@ -8,7 +8,7 @@ from cwskim.skimmer import Skimmer
 def test_one_strong_station_decodes_exactly():
     st = [synth.Station(call="K1ABC", offset_hz=1234.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC",
                         jitter=0.0, gap_s=1.0, start_s=0.5)]
-    r = evaluate.run(st, fs=48000, seconds=25, seed=3)
+    r = evaluate.run(st, fs=48000, seconds=40, seed=3)
     assert r.found == 1
     assert r.rows[0]["cer"] < 0.03
     assert r.spotted == 1 and r.spots == 1
@@ -32,7 +32,7 @@ def test_spot_frequency_and_center():
     fs = 48000
     st = [synth.Station(call="W1AW", offset_hz=-3000.0, wpm=22, snr_db=20, text="CQ CQ DE W1AW W1AW K",
                         jitter=0.0, gap_s=1.0)]
-    iq = synth.render(st, fs, 25, seed=2)
+    iq = synth.render(st, fs, 40, seed=2)
     sk = Skimmer(fs, 7.030e6, start_time=0)
     for i in range(0, len(iq), 4800):
         sk.process(iq[i:i + 4800])
@@ -47,7 +47,7 @@ def test_digital_windows_are_skipped():
     fs, center = 48000, 14.060e6
     st = [synth.Station(call="K1ABC", offset_hz=-10000.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC", jitter=0.0, gap_s=1.0),
           synth.Station(call="W2XYZ", offset_hz=15500.0, wpm=25, snr_db=20, text="CQ TEST W2XYZ W2XYZ", jitter=0.0, gap_s=1.0)]
-    iq = synth.render(st, fs, 20, seed=4)
+    iq = synth.render(st, fs, 35, seed=4)
     calls = {}
     for exclude in (None, []):
         sk = Skimmer(fs, center, start_time=0, exclude=exclude)
@@ -60,7 +60,7 @@ def test_digital_windows_are_skipped():
 
 def test_rtty_next_to_cw_is_not_decoded_or_spotted():
     """An RTTY signal (170 Hz shift, 45.45 baud, random bits) beside a CW station."""
-    fs, seconds = 48000, 25
+    fs, seconds = 48000, 40
     rng = np.random.default_rng(9)
     st = [synth.Station(call="K1ABC", offset_hz=-3000.0, wpm=25, snr_db=18, text="CQ TEST K1ABC K1ABC",
                         jitter=0.0, gap_s=1.0)]

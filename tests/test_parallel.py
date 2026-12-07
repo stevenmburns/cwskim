@@ -6,7 +6,7 @@ from cwskim.parallel import BandConfig, ParallelSkimmer
 
 
 def test_two_bands_in_workers():
-    fs, seconds = 48000, 20
+    fs, seconds = 48000, 35
     bands = {
         "40 m": (7.040e6, synth.Station(call="K1ABC", offset_hz=-4000.0, wpm=26, snr_db=18,
                                         text="CQ TEST K1ABC K1ABC", jitter=0.0, gap_s=0.5)),
