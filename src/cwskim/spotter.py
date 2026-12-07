@@ -109,7 +109,13 @@ class CallTracker:
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):
             self.seen[word] = [t for t in self.seen[word] if now - t < self.window_s] + [now]
-            if any(w.startswith(CQ_WORDS) or w in ("DE", "QRZ") for w in list(self.words)[-4:]):
+            recent = list(self.words)[-4:]
+            # After CQ, TEST or QRZ, a call within a few words is the caller. After DE only the
+            # call right after it (or its repeat) is the sender: in "VK2BJ DE KT5E K VK2BJ DE"
+            # the DE before VK2BJ belongs to the previous over.
+            after_de = bool(recent) and (recent[-1] == "DE" or (len(recent) >= 2 and recent[-2] == "DE"
+                                                                and recent[-1] == word))
+            if after_de or any(w.startswith(CQ_WORDS) or w == "QRZ" for w in recent):
                 self.cq_context.add(word)
         self.words.append(word)
         for call in (word, prev):
@@ -119,22 +125,38 @@ class CallTracker:
                 self.pending.setdefault(call, now)
         return self.due(now)
 
-    def due(self, now: float) -> list[tuple[str, str]]:
-        """Calls whose hold time is over. Among calls one character apart on this
-        channel, only the best supported is reported: most decodes, then the longer."""
+    def due(self, now: float, flush: bool = False) -> list[tuple[str, str]]:
+        """Calls whose hold time is over (all pending calls with flush, at the end of a
+        stream or when the channel closes). Among calls one character apart on this
+        channel only the best supported is reported: see _beats."""
         found = []
         for call, t in list(self.pending.items()):
-            if now - t < self.hold_s:
+            if now - t < self.hold_s and not flush:
                 continue
             del self.pending[call]
-            rivals = [c for c in self.seen if c != call and similar(c, call) and self.seen[c]]
-            def support(c: str) -> tuple:
-                return (len([x for x in self.seen[c] if now - x < self.window_s]), len(c))
-            if any(support(r) > support(call) for r in rivals) or any(similar(call, r) for r in self.reported):
+            rivals = [c for c in self.seen if c != call and similar(c, call) and self._count(c, now)]
+            if any(self._beats(r, call, now) for r in rivals) or any(similar(call, r) for r in self.reported):
                 continue
             self.reported.add(call)
             found.append((call, "CQ" if call in self.cq_context else "DX"))
         return found
+
+    def flush(self, now: float) -> list[tuple[str, str]]:
+        return self.due(now, flush=True)
+
+    def _count(self, c: str, now: float) -> int:
+        return len([x for x in self.seen[c] if now - x < self.window_s])
+
+    def _beats(self, a: str, b: str, now: float) -> bool:
+        """Does call a have better support than b? A decoder loses a character far more
+        often than it invents one (a dit missed while locking on, a slow letter split
+        off), so a call one character longer that has qualified wins: K1RM over K1M or
+        K1R, KT8M over T8M. Otherwise most decodes, then the longer call."""
+        if len(a) == len(b) + 1 and self._count(a, now) >= self.repeats:
+            return True
+        if len(b) == len(a) + 1 and self._count(b, now) >= self.repeats:
+            return False
+        return (self._count(a, now), len(a)) > (self._count(b, now), len(b))
 
 
 class SpotFilter:

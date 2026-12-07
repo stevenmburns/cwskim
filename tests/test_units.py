@@ -220,3 +220,38 @@ def test_no_join_into_a_non_call():
 def test_slow_t_junk():
     from cwskim.skimmer import looks_like_junk
     assert looks_like_junk("T T T TT T E T TT", 9)
+
+
+# --- replay fixes: end-of-stream flush, longer variant, QSO partner, timestamps ------
+
+def test_flush_reports_a_call_still_on_hold():
+    tr = CallTracker(hold_s=15)
+    assert tr.add_text("CQ TEST K1ABC K1ABC ", 0) == []
+    assert tr.flush(3) == [("K1ABC", "CQ")]
+    assert tr.flush(4) == []
+
+
+def test_longer_variant_wins_even_with_fewer_decodes():
+    # 15 m replay: "DE K1RM K1R T CQCQ DX DE K ARM K1R M" made K1M/K1R out-count K1RM
+    tr = CallTracker(hold_s=15)
+    tr.add_text("CQ DX DE K1M K1M CQ DX DE K1M ", 0)
+    tr.add_text("CQ DX DE K1RM K1RM ", 5)
+    assert tr.due(16) == []                       # K1M loses to K1RM
+    assert tr.due(21) == [("K1RM", "CQ")]
+
+
+def test_qso_partner_after_an_earlier_de_is_not_cq():
+    # "VK2BJ DE KT5E K" repeated: the DE before VK2BJ belongs to the previous over
+    got = CallTracker(hold_s=0).add_text("VK2BJ DE KT5E K VK2BJ DE KT5E K VK2BJ DE KT5E K ", 0)
+    assert ("VK2BJ", "CQ") not in got and ("KT5E", "CQ") in got
+
+
+def test_recording_start_from_the_file_name(tmp_path):
+    import calendar
+    from cwskim.cli import _recording_start
+    p = tmp_path / "hl2_20m_14060000Hz_192k_20261207_213940Z.wav"
+    synth.write_iq_wav(str(p), np.zeros(4800, np.complex64), 48000)
+    assert _recording_start(str(p)) == calendar.timegm((2026, 12, 7, 21, 39, 40, 0, 0, 0))
+    q = tmp_path / "plain.wav"
+    synth.write_iq_wav(str(q), np.zeros(48000, np.complex64), 48000)
+    assert abs(_recording_start(str(q)) - (q.stat().st_mtime - 1.0)) < 1e-3

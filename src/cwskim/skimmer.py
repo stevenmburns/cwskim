@@ -32,6 +32,8 @@ class Channel:
     opened: float = 0.0           # stream time it was opened, s
     call: str = ""                # the last call spotted on this channel
     junk: bool = False            # decoding as noise or a non-CW signal (see looks_like_junk)
+    snr_db: float = 0.0           # SNR and speed as of the last decoded text: a held spot is
+    wpm: float = 0.0              # reported later, perhaps after the station has stopped
 
 
 SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: tiny symbols, or none at all
@@ -146,15 +148,15 @@ class Skimmer:
             if any(abs(k - a) <= 10 and p90[a] > 300 * p90[k] for a in accepted):
                 continue
             accepted.append(int(k))
-        # Three or more peaks packed within a few hundred Hz are one wide signal
-        # (RTTY, packet, Olivia...), not a pileup of CW stations: open nothing there.
-        wide = {k for k in accepted if sum(abs(k - j) <= self.wide_bins for j in accepted) >= 3}
+        # Four or more peaks packed within a few hundred Hz are one wide signal
+        # (packet, Olivia, MFSK...): open nothing new there. Three is not enough: two or
+        # three CW stations working each other, or a small pileup, sit that close. Channels
+        # already open stay open; if one is a wide signal, looks_like_junk quiets it.
+        wide = {k for k in accepted if sum(abs(k - j) <= self.wide_bins for j in accepted) >= 4}
         for k in accepted:
             if k in wide or any(abs(k - b) <= 3 for b in self.channels):
                 continue
             self._open(k, p90)
-        for b in [b for b in self.channels if any(abs(b - k) <= 1 for k in wide)]:
-            self._close(b)
         for b, ch in list(self.channels.items()):
             if ch.decoder.idle_seconds() > self.idle_close_s and self.now - ch.opened > self.idle_close_s:
                 self._close(b)
@@ -172,6 +174,8 @@ class Skimmer:
 
     def _close(self, b: int) -> None:
         ch = self.channels.pop(b)
+        if not ch.junk:
+            self._spot(ch, ch.tracker.flush(self.now))       # don't lose calls still on hold
         if self.on_text and ch.decoder.symbol:
             self.on_text(ch, "\n")
 
@@ -186,15 +190,22 @@ class Skimmer:
         ch.junk = looks_like_junk(ch.text, ch.decoder.wpm)
         if ch.junk:                       # keep decoding, so it recovers if real CW appears, but stay quiet
             return
+        ch.snr_db, ch.wpm = ch.decoder.snr_db, ch.decoder.wpm
         if self.on_text:
             self.on_text(ch, text)
         self._spot(ch, ch.tracker.add_text(text, self.now))
 
+    def flush(self) -> None:
+        """End of the stream: report the calls still on hold."""
+        for ch in self.channels.values():
+            if not ch.junk:
+                self._spot(ch, ch.tracker.flush(self.now))
+
     def _spot(self, ch: Channel, calls: list[tuple[str, str]]) -> None:
         for call, kind in calls:
             spot = Spot(time=self.start_time + self.now, freq_hz=self.center_hz + ch.offset_hz,
-                        call=call, kind=kind, wpm=ch.decoder.wpm,
-                        snr_db=ch.decoder.snr_db + 10 * np.log10(self.stft.enbw_hz / 500.0))
+                        call=call, kind=kind, wpm=ch.wpm or ch.decoder.wpm,
+                        snr_db=ch.snr_db + 10 * np.log10(self.stft.enbw_hz / 500.0))
             ch.call = call
             if self.filter.accept(spot):
                 self.spots.append(spot)
