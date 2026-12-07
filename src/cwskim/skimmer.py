@@ -29,6 +29,7 @@ class Channel:
     tracker: CallTracker
     text: str = ""                # everything decoded so far (trimmed)
     opened: float = 0.0           # stream time it was opened, s
+    call: str = ""                # the last call spotted on this channel
 
 
 class Skimmer:
@@ -37,7 +38,8 @@ class Skimmer:
                  history_s: float = 2.5, detect_every_s: float = 1.0, idle_close_s: float = 30.0,
                  start_time: float | None = None, all_calls: bool = False,
                  on_spot: Callable[[Spot], None] | None = None,
-                 on_text: Callable[[Channel, str], None] | None = None):
+                 on_text: Callable[[Channel, str], None] | None = None,
+                 on_frames: Callable[[np.ndarray], None] | None = None):
         self.stft = Stft(fs, bin_hz, frame_rate)
         self.center_hz = center_hz
         self.detect_db = detect_db          # signal over the band's noise floor to open a channel
@@ -49,6 +51,7 @@ class Skimmer:
         self.on_spot = on_spot
         self.all_calls = all_calls
         self.on_text = on_text
+        self.on_frames = on_frames          # every new block of FFT powers, for displays
         self.history = np.zeros((0, self.stft.n), dtype=np.float32)
         self.channels: dict[int, Channel] = {}
         self.filter = SpotFilter()
@@ -73,6 +76,8 @@ class Skimmer:
         self.noise_power = float(np.median(self.history[:, self.usable].mean(axis=0)))
         noise_rms = np.sqrt(self.noise_power)
         self.frames += len(p)
+        if self.on_frames:
+            self.on_frames(p)
         for ch in list(self.channels.values()):
             self._feed(ch, np.sqrt(p[:, ch.bin]), noise_rms)
         self._since_detect += len(p)
@@ -139,6 +144,7 @@ class Skimmer:
             spot = Spot(time=self.start_time + self.now, freq_hz=self.center_hz + ch.offset_hz,
                         call=call, kind=kind, wpm=ch.decoder.wpm,
                         snr_db=ch.decoder.snr_db + 10 * np.log10(self.stft.enbw_hz / 500.0))
+            ch.call = call
             if self.filter.accept(spot):
                 self.spots.append(spot)
                 if self.on_spot:

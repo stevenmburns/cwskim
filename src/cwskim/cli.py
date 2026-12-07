@@ -5,6 +5,10 @@
   cwskim synth band.wav                write a synthetic band as an IQ WAV (+ truth JSON)
   cwskim file band.wav --center 14.025e6
   cwskim hl2 --bands 40,20,15          live from a Hermes-Lite 2, one receiver per band
+
+  --plot out.png (demo, file)          waterfall picture with the spotted calls and decoded text
+  --web 8080 (demo, file, hl2)         live view in a browser at http://this-computer:8080/
+                                       (demo and file then play in real time)
 """
 from __future__ import annotations
 
@@ -25,13 +29,49 @@ BAND_CENTERS = {"160": 1.830e6, "80": 3.540e6, "40": 7.040e6, "30": 10.120e6, "2
                 "17": 18.090e6, "15": 21.060e6, "12": 24.910e6, "10": 28.060e6}
 
 
-def _printer(call: str, server=None):
+def _printer(call: str, server=None, web=None):
     def on_spot(spot: Spot) -> None:
         line = spot.format(call)
         print(line, flush=True)
         if server:
             server.send(line)
+        if web:
+            web.spot(spot)
     return on_spot
+
+
+def _web(a: argparse.Namespace, bands: list[tuple[str, Skimmer]]):
+    """Start the browser view and hook it to the skimmers; None without --web."""
+    if not getattr(a, "web", 0):
+        return None
+    from .web import WebView
+    view = WebView(a.web, bands, spotter=getattr(a, "call", "N0CALL"))
+    for i, (_, sk) in enumerate(bands):
+        sk.on_frames = _chain(sk.on_frames, view.frames(i))
+        sk.on_spot = _printer(getattr(a, "call", "N0CALL"), getattr(a, "_telnet_server", None), view)
+    print(f"live view: http://localhost:{a.web}/  (or this computer's address)", flush=True)
+    return view
+
+
+def _chain(first, second):
+    """Call both frame hooks (a waterfall picture and the browser view can share a skimmer)."""
+    if first is None:
+        return second
+    def both(p):
+        first(p)
+        second(p)
+    return both
+
+
+def _paced(blocks, fs: float):
+    """Yield blocks no faster than real time, for watching a recording live."""
+    t0, n = time.monotonic(), 0
+    for b in blocks:
+        n += len(b)
+        ahead = n / fs - (time.monotonic() - t0)
+        if ahead > 0:
+            time.sleep(ahead)
+        yield b
 
 
 def _channel_table(skimmers: list[Skimmer], width: int = 70) -> str:
@@ -50,13 +90,39 @@ def cmd_demo(a: argparse.Namespace) -> None:
     st = synth.make_stations(a.stations, 0.4 * a.fs, seed=a.seed, snr_db=(a.snr_min, a.snr_max))
     print(f"Synthetic band: {len(st)} stations over {0.4 * a.fs / 1e3:.0f} kHz, SNR {a.snr_min:g} to "
           f"{a.snr_max:g} dB in 500 Hz, {a.seconds:g} s at {a.fs / 1e3:g} ksps\n")
-    r = evaluate.run(st, a.fs, a.seconds, seed=a.seed)
+    if a.web:
+        return _demo_live(a, st)
+    wf = None
+    if a.plot:
+        from .plot import WaterfallRecorder
+        wf = WaterfallRecorder(200.0)
+    r = evaluate.run(st, a.fs, a.seconds, seed=a.seed, on_frames=wf)
+    if a.plot:
+        from .plot import plot
+        plot(r.skimmer, wf, a.plot, f"cwskim demo: {len(st)} synthetic stations, offsets from the band centre")
+        print(f"wrote {a.plot}")
     print(f"{'offset':>8} {'call':<9} {'SNR':>4} {'WPM':>4}  {'found':<5} {'CER':>5} {'spot':<5} decoded (last 80 characters)")
     for row in sorted(r.rows, key=lambda x: x["offset_hz"]):
         print(f"{row['offset_hz']:8.0f} {row['call']:<9} {row['snr_db']:4.0f} {row['wpm']:4.0f}  "
               f"{'yes' if row['found'] else 'NO':<5} {100 * row['cer']:4.0f}% "
               f"{'yes' if row['spotted'] else ('-' if not row['cq'] else 'no'):<5} {row['decoded']}")
     print("\n" + r.summary())
+
+
+def _demo_live(a: argparse.Namespace, st: list) -> None:
+    """Play the synthetic band in real time, over and over, for the browser view."""
+    iq = synth.render(st, a.fs, a.seconds, a.seed)
+    sk = Skimmer(a.fs, a.center, on_spot=_printer(a.call))
+    view = _web(a, [("synthetic band", sk)])
+    print(f"playing {a.seconds:g} s of synthetic band in a loop; Ctrl-C to stop")
+    block = int(0.1 * a.fs)
+    try:
+        while True:
+            for b in _paced((iq[i:i + block] for i in range(0, len(iq), block)), a.fs):
+                sk.process(b)
+                view.tick()
+    except KeyboardInterrupt:
+        view.close()
 
 
 def cmd_sweep(a: argparse.Namespace) -> None:
@@ -84,16 +150,33 @@ def cmd_file(a: argparse.Namespace) -> None:
             sys.exit("--center is needed: the file name doesn't give the centre frequency")
         a.center = float(m.group(1))
     fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
-    server = _server(a)
+    a._telnet_server = server = _server(a)
     sk = Skimmer(fs, a.center, start_time=os.path.getmtime(a.wav), on_spot=_printer(a.call, server),
                  all_calls=a.all_calls)
+    wf = None
+    if a.plot:
+        from .plot import WaterfallRecorder
+        wf = WaterfallRecorder(sk.stft.frame_rate)
+        sk.on_frames = wf
+    view = _web(a, [(os.path.basename(a.wav), sk)])
+    if view:
+        blocks = _paced(blocks, fs)
     t0 = time.time()
-    for b in blocks:
-        sk.process(b)
+    try:
+        for b in blocks:
+            sk.process(b)
+            if view:
+                view.tick()
+    except KeyboardInterrupt:
+        pass
     print(f"\n{sk.now:.0f} s of IQ at {fs / 1e3:g} ksps in {time.time() - t0:.1f} s; "
           f"{len(sk.channels)} channels open, {len(sk.spots)} spots")
     if a.text:
         print(_channel_table([sk]))
+    if a.plot:
+        from .plot import plot
+        plot(sk, wf, a.plot, os.path.basename(a.wav))
+        print(f"wrote {a.plot}")
 
 
 def cmd_hl2(a: argparse.Namespace) -> None:
@@ -110,9 +193,10 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     if len(bands) > r["receivers"]:
         sys.exit(f"{len(bands)} bands but the gateware has {r['receivers']} receivers")
     print(f"HL2 {r['ip']} gateware {r['gateware']}, {r['receivers']} receivers; bands {', '.join(bands)} m")
-    server = _server(a)
+    a._telnet_server = server = _server(a)
     on_spot = _printer(a.call, server)
     skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls) for b in bands]
+    view = _web(a, [(f"{b} m", sk) for b, sk in zip(bands, skimmers)])
     src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
     recorders = []
     if a.record:
@@ -130,6 +214,8 @@ def cmd_hl2(a: argparse.Namespace) -> None:
                 sk.process(x)
             for rec, x in zip(recorders, blocks):
                 rec.write(x)
+            if view:
+                view.tick()
             if a.text and time.time() - last > a.text:
                 last = time.time()
                 print(f"--- {time.strftime('%H:%M:%S')}  dropped {src.dropped}\n{_channel_table(skimmers)}", flush=True)
@@ -169,6 +255,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("demo", help="decode a synthetic band and score the result")
     band_args(p)
+    p.add_argument("--plot", default="", help="write a waterfall picture to this PNG")
+    p.add_argument("--web", type=int, default=0, help="instead, play the band in real time to a browser on this port")
+    p.add_argument("--center", type=float, default=14.025e6, help="with --web: frequency to show as the band centre")
+    p.add_argument("--call", default="N0CALL", help="with --web: your call, shown as the spotter")
     p.set_defaults(fn=cmd_demo)
 
     p = sub.add_parser("sweep", help="decode quality against SNR, on synthetic bands")
@@ -190,6 +280,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="frequency of the recording's centre, Hz (read from the name of `hl2 --record` files)")
     p.add_argument("--swap-iq", action="store_true", help="the recording has Q on the left")
     p.add_argument("--text", action="store_true", help="print each channel's decoded text at the end")
+    p.add_argument("--plot", default="", help="write a waterfall picture to this PNG")
+    p.add_argument("--web", type=int, default=0, help="play in real time to a browser on this port")
     spot_args(p)
     p.set_defaults(fn=cmd_file)
 
@@ -201,6 +293,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
     p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
     p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")
+    p.add_argument("--web", type=int, default=0, help="live view in a browser on this port")
     spot_args(p)
     p.set_defaults(fn=cmd_hl2)
 

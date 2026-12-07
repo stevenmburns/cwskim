@@ -57,6 +57,7 @@ class Result:
     cpu_s: float
     seconds: float
     rows: list[dict]
+    skimmer: Skimmer | None = None
 
     @property
     def precision(self) -> float:
@@ -104,7 +105,8 @@ def run(stations: list[synth.Station], fs: float = 48000, seconds: float = 60, s
     return Result(stations=len(stations), found=sum(r["found"] for r in rows),
                   spotted=sum(r["spotted"] for r in rows if r["cq"]),
                   cq_stations=sum(r["cq"] for r in rows), spots=len(sk.spots), good_spots=good,
-                  mean_cer=float(np.mean(cers)) if cers else 1.0, cpu_s=cpu, seconds=seconds, rows=rows)
+                  mean_cer=float(np.mean(cers)) if cers else 1.0, cpu_s=cpu, seconds=seconds, rows=rows,
+                  skimmer=sk)
 
 
 def sweep(snrs: list[float], n: int = 12, fs: float = 48000, seconds: float = 45, trials: int = 3) -> list[tuple]:

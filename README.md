@@ -54,12 +54,31 @@ IQ ─> short-time FFT ─> power per bin, 200 frames/s ─┬─> detector (eac
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/cwskim demo            # make a synthetic band, skim it, score it
+.venv/bin/cwskim demo --plot wf.png   # ... and draw it
+.venv/bin/cwskim demo --web 8080      # ... or watch it live in a browser
 .venv/bin/cwskim sweep           # decode quality against SNR
 .venv/bin/cwskim synth band.wav  # write a synthetic band as an IQ WAV (and its answers as JSON)
 .venv/bin/cwskim file band.wav --center 14.025e6 --call N0CALL --text
 .venv/bin/cwskim hl2 --ip 169.254.19.221 --bands 40,30,20 --call N0CALL --telnet 7300 --record rec
 .venv/bin/pytest
 ```
+
+## Seeing it
+
+- `--plot out.png` (on `demo` and `file`) draws a waterfall of the run: the
+  band over time, each station's call where it was spotted, and every
+  channel's decoded text underneath. Needs matplotlib
+  (`pip install -e '.[plot]'`).
+- `--web 8080` (on `demo`, `file` and `hl2`) serves a live view at
+  `http://this-computer:8080/`. It shows a scrolling waterfall for each band,
+  call tags over the stations, a table of what every channel is decoding, and
+  recent spots. `demo` and `file` play at real time, so you can watch it
+  without a radio. It uses only the standard library: a small HTTP server
+  sending Server-Sent Events to one HTML page (`web.py`).
+
+![waterfall](docs/waterfall.png)
+
+![live view](docs/live_view.png)
 
 `demo` and `sweep` need no radio. `synth.py` builds a band of stations with
 known calls, speeds, keying jitter, sloppy dah ratios, fading and noise. The
@@ -118,6 +137,8 @@ would want the work spread over a few processes.
 | `evaluate.py` | Scores a run against a synthetic band's answers |
 | `sources.py` | IQ WAV reader, Hermes-Lite 2 Protocol 1 receiver |
 | `telnet.py` | Minimal DX-cluster style spot server |
+| `plot.py` | Waterfall picture of a run |
+| `web.py` | Live browser view: waterfall, calls, decoded text, spots |
 | `cli.py` | `cwskim demo / sweep / synth / file / hl2` |
 
 MIT licensed. Written by Steve KK7KNB with Claude Code.
