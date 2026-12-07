@@ -57,7 +57,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/cwskim sweep           # decode quality against SNR
 .venv/bin/cwskim synth band.wav  # write a synthetic band as an IQ WAV (and its answers as JSON)
 .venv/bin/cwskim file band.wav --center 14.025e6 --call N0CALL --text
-.venv/bin/cwskim hl2 --bands 40,30,20 --call N0CALL --telnet 7300
+.venv/bin/cwskim hl2 --ip 169.254.19.221 --bands 40,30,20 --call N0CALL --telnet 7300 --record rec
 .venv/bin/pytest
 ```
 
@@ -68,7 +68,11 @@ truth.
 
 `hl2` talks openHPSDR Protocol 1 to a Hermes-Lite 2, one receiver per band
 (up to 12 with 12-receiver gateware), at 192 ksps by default. It never sets
-MOX, so it cannot transmit. **It hasn't been tried on a radio yet.**
+MOX, so it cannot transmit. Give the radio's address with `--ip` if it is on
+a link-local (169.254.x.x) network. `--record DIR` also saves each band's IQ
+to a WAV, which `cwskim file` can replay later; the centre frequency is read
+from the file name. The live path is tested against a fake radio on
+localhost (`tests/fake_hl2.py`). **It hasn't been tried on a real radio yet.**
 
 ## How well it works
 

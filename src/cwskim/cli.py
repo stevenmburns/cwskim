@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -77,6 +78,11 @@ def cmd_synth(a: argparse.Namespace) -> None:
 
 
 def cmd_file(a: argparse.Namespace) -> None:
+    if a.center is None:          # recordings made by `cwskim hl2 --record` carry it in the name
+        m = re.search(r"_(\d{6,9})Hz_", os.path.basename(a.wav))
+        if not m:
+            sys.exit("--center is needed: the file name doesn't give the centre frequency")
+        a.center = float(m.group(1))
     fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
     server = _server(a)
     sk = Skimmer(fs, a.center, start_time=os.path.getmtime(a.wav), on_spot=_printer(a.call, server),
@@ -108,12 +114,22 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     on_spot = _printer(a.call, server)
     skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls) for b in bands]
     src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
+    recorders = []
+    if a.record:
+        os.makedirs(a.record, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
+        for b in bands:
+            path = os.path.join(a.record, f"hl2_{b}m_{int(BAND_CENTERS[b])}Hz_{a.rate // 1000}k_{stamp}.wav")
+            recorders.append(sources.IqRecorder(path, a.rate))
+            print(f"recording {path}")
     src.start()
     last = time.time()
     try:
         for blocks in src:
             for sk, x in zip(skimmers, blocks):
                 sk.process(x)
+            for rec, x in zip(recorders, blocks):
+                rec.write(x)
             if a.text and time.time() - last > a.text:
                 last = time.time()
                 print(f"--- {time.strftime('%H:%M:%S')}  dropped {src.dropped}\n{_channel_table(skimmers)}", flush=True)
@@ -121,6 +137,9 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         pass
     finally:
         src.stop()
+        for rec in recorders:
+            rec.close()
+        print(f"stopped; {sum(len(sk.spots) for sk in skimmers)} spots, {src.dropped} dropped blocks or packets")
 
 
 def _server(a: argparse.Namespace):
@@ -167,7 +186,8 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("file", help="skim an IQ WAV recording")
     p.add_argument("wav")
-    p.add_argument("--center", type=float, required=True, help="frequency of the recording's centre, Hz")
+    p.add_argument("--center", type=float, default=None,
+                   help="frequency of the recording's centre, Hz (read from the name of `hl2 --record` files)")
     p.add_argument("--swap-iq", action="store_true", help="the recording has Q on the left")
     p.add_argument("--text", action="store_true", help="print each channel's decoded text at the end")
     spot_args(p)
@@ -175,7 +195,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("hl2", help="skim live from a Hermes-Lite 2")
     p.add_argument("--bands", default="40,20", help=f"comma-separated, from {','.join(BAND_CENTERS)}")
-    p.add_argument("--ip", default=None, help="the radio's address (default: broadcast discovery)")
+    p.add_argument("--ip", default=None, help="the radio's address; give it for a link-local (169.254.x.x) radio, "
+                   "since a plain broadcast may leave on another interface")
+    p.add_argument("--record", default="", help="also save each band's IQ to a WAV in this folder")
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
     p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
     p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")

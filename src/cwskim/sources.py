@@ -54,11 +54,31 @@ def _pcm_to_float(raw: bytes, width: int) -> np.ndarray:
     raise ValueError(f"unsupported sample width {width} bytes")
 
 
+class IqRecorder:
+    """Write IQ to a two-channel 32-bit WAV as it arrives (samples in +-1)."""
+
+    def __init__(self, path: str, fs: float):
+        self.w = wave.open(path, "wb")
+        self.w.setnchannels(2)
+        self.w.setsampwidth(4)
+        self.w.setframerate(int(fs))
+
+    def write(self, iq: np.ndarray) -> None:
+        d = np.empty(2 * len(iq), dtype="<i4")
+        d[0::2] = np.clip(np.round(iq.real * 2147483647.0), -2147483647, 2147483647)
+        d[1::2] = np.clip(np.round(iq.imag * 2147483647.0), -2147483647, 2147483647)
+        self.w.writeframes(d.tobytes())
+
+    def close(self) -> None:
+        self.w.close()
+
+
 # --- Hermes-Lite 2 -------------------------------------------------------------
 
 RATE_CODES = {48000: 0, 96000: 1, 192000: 2, 384000: 3}
 FREQ_ADDR = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x12, 0x13, 0x14, 0x15, 0x16]
-# N2ADR filter board low-pass bits, chosen from the lowest band in use
+# N2ADR filter board low-pass bits. One low-pass serves every receiver, so it is
+# chosen to pass the highest band in use.
 FILTERS = [(2.0e6, 0b0000001), (4.0e6, 0b1000010), (7.5e6, 0b1000100), (14.5e6, 0b1001000),
            (21.5e6, 0b1010000), (30.0e6, 0b1100000)]
 TX_PACKETS_PER_S = 48000 / 126      # the radio expects this many host packets a second
@@ -122,7 +142,7 @@ class HL2Source:
             raise ValueError("LNA gain is -12 to 48 dB")
         self.ip, self.freqs, self.rate, self.nrx = ip, list(freqs_hz), rate, len(freqs_hz)
         self.block = int(block_s * rate)
-        lpf = next((bits for top, bits in FILTERS if min(freqs_hz) <= top), FILTERS[-1][1])
+        lpf = next((bits for top, bits in FILTERS if max(freqs_hz) <= top), FILTERS[-1][1])
         self.regs = {
             # C1 rate, C2 open-collector (filter) bits, C4 receivers - 1 and duplex. C0 bit 0 (MOX) stays 0.
             0x00: bytes([RATE_CODES[rate], lpf << 1, 0, ((self.nrx - 1) << 3) | 0x04]),

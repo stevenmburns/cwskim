@@ -1,0 +1,67 @@
+"""The live HL2 path against a fake radio on localhost (real time: about 15 s)."""
+import socket
+import time
+
+import numpy as np
+import pytest
+
+from cwskim import sources, synth
+from cwskim.cli import BAND_CENTERS
+from cwskim.skimmer import Skimmer
+
+from fake_hl2 import FakeHL2
+
+
+def port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+@pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
+def test_live_path_against_fake_radio(tmp_path):
+    fs, seconds = 48000, 16
+    st40 = [synth.Station(call="K1ABC", offset_hz=2000.0, wpm=28, snr_db=20, text="CQ TEST K1ABC K1ABC",
+                          jitter=0.0, gap_s=0.5, start_s=0.3)]
+    st20 = [synth.Station(call="DL2XYZ", offset_hz=-6000.0, wpm=24, snr_db=20, text="CQ CQ DE DL2XYZ DL2XYZ K",
+                          jitter=0.0, gap_s=0.5, start_s=0.3)]
+    bands = [0.01 * synth.render(st40, fs, seconds, seed=1), 0.01 * synth.render(st20, fs, seconds, seed=2)]
+    with FakeHL2(bands, fs) as radio:
+        found = sources.discover(ip="127.0.0.1")
+        assert found and found[0]["gateware"] == "75.50" and found[0]["receivers"] == 2
+        freqs = [BAND_CENTERS["40"], BAND_CENTERS["20"]]
+        sks = [Skimmer(fs, f) for f in freqs]
+        rec = sources.IqRecorder(str(tmp_path / "rx.wav"), fs)
+        src = sources.HL2Source("127.0.0.1", freqs, rate=fs, lna_db=20)
+        src.start()
+        t0 = time.monotonic()
+        for blocks in src:
+            for sk, x in zip(sks, blocks):
+                sk.process(x)
+            rec.write(blocks[0])
+            if time.monotonic() - t0 > seconds - 1:
+                break
+        src.stop()
+        rec.close()
+        # what the host told the radio
+        assert not radio.mox_seen
+        assert radio.regs[0x00][0] == 0                                  # 48 ksps
+        assert radio.regs[0x00][3] >> 3 == 1                             # 2 receivers
+        assert radio.regs[0x00][1] >> 1 == 0b1001000                     # 14.5 MHz low-pass: passes 20 m
+        assert struct_freq(radio.regs[0x02]) == int(freqs[0])
+        assert struct_freq(radio.regs[0x03]) == int(freqs[1])
+        assert radio.regs[0x0A][3] == 0x40 | 32                          # LNA 20 dB
+    spots = [(s.call, round(s.freq_hz / 100)) for sk in sks for s in sk.spots]
+    assert ("K1ABC", round((freqs[0] + 2000) / 100)) in spots
+    assert ("DL2XYZ", round((freqs[1] - 6000) / 100)) in spots
+    fs2, blocks = sources.read_iq_wav(str(tmp_path / "rx.wav"))
+    assert fs2 == fs and sum(len(b) for b in blocks) > 10 * fs
+
+
+def struct_freq(b: bytes) -> int:
+    return int.from_bytes(b, "big")
