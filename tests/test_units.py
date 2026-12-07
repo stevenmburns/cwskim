@@ -9,7 +9,6 @@ from cwskim.decoder import CwDecoder
 from cwskim.evaluate import best_window_cer, edit_distance
 from cwskim.spotter import CallTracker, Spot, SpotFilter, is_call
 
-
 # --- morse ---------------------------------------------------------------------
 
 def test_paris_is_50_units():
@@ -248,6 +247,7 @@ def test_qso_partner_after_an_earlier_de_is_not_cq():
 
 def test_recording_start_from_the_file_name(tmp_path):
     import calendar
+
     from cwskim.cli import _recording_start
     p = tmp_path / "hl2_20m_14060000Hz_192k_20261207_213940Z.wav"
     synth.write_iq_wav(str(p), np.zeros(4800, np.complex64), 48000)
@@ -255,3 +255,47 @@ def test_recording_start_from_the_file_name(tmp_path):
     q = tmp_path / "plain.wav"
     synth.write_iq_wav(str(q), np.zeros(48000, np.complex64), 48000)
     assert abs(_recording_start(str(q)) - (q.stat().st_mtime - 1.0)) < 1e-3
+
+
+# --- second replay: channel texts copied from the recordings ---------------------------
+
+def spots_from(text: str) -> set[str]:
+    tr = CallTracker(hold_s=15)
+    got = tr.add_text(text, 0) + tr.flush(1)
+    return {c for c, _ in got}
+
+
+def test_call_sent_with_a_gap_after_the_prefix_letter():
+    # 21014.9: KT8M sends "DE K T8 M"; it was spotted as T8M
+    assert spots_from("KE QRED ? K R L IZ CQ * CQ D E K T8 M K T8 M CQ CQ D E K T8 M N T T T EL T T K E NQ ") == {"KT8M"}
+    # 21041.0: KE2BVB sends "K E2 B V B"; it was spotted as E2B
+    assert spots_from("QRL ? URL? RQ CQ CQ D E K E2 B E T B K E2 B V B K E NQ CQ CQ E K E2 B VB K E2 B A B K "
+                      "EQ CQ CQ D E K E2 B V B K E2 B K NQ CQ CQ D E K E2 B V B K J B VB K ") == {"KE2BVB"}
+
+
+def test_split_call_after_a_split_de():
+    assert spots_from("CQ DX DE JM7 O L W JM7 O L W K ") == {"JM7OLW"}
+
+
+def test_k1rm_corrects_an_earlier_k1m():
+    tr = CallTracker(hold_s=15)
+    got = tr.add_text("VV TEIT C GT CGT CQ DX DE K1 M K1 M CQ CQ ", 0) + tr.due(16)
+    assert got == [("K1M", "CQ")]                        # all there was to go on
+    got = tr.add_text("CQDX DE K1R M K1 M K1R M DX K NQ CQ K QDX DE K1RM J Q CQ ", 60) + tr.due(80)
+    assert ("K1RM", "CQ") in got                         # the fuller copy still goes out
+
+
+def test_miscopy_right_after_de_does_not_hide_the_call():
+    # 14059.0 and 14041.0: the word after DE was a miscopy, the call came next
+    assert "N7MEB" in spots_from(" Q QR I? *** CQ CN PO DE N7A N7MEB KU2O KF 2O? KUU N U 2O X 57N T TBK RRU "
+                                  "IN55NNYNYBK X FB N Y T E3 N7MEB EE DMND WN7 U *MS JT NE 5NN NM* ")
+    assert "NF7N" in spots_from(" CQ CQ CE A DE NF7EE NF7N T N* N7N NFMIN K NF7N DE WK0D ")
+
+
+def test_no_joined_call_swallows_the_next_fragment():
+    assert spots_from("CQ DE N 8 H N N 8 H N K ") == {"N8HN"}
+
+
+def test_a_channel_with_clean_calls_is_not_junk_despite_qrm():
+    from cwskim.skimmer import looks_like_junk
+    assert not looks_like_junk(" K6DDJ E KFSWW *SWW C *SWW A6DDW K6DDJ K6DN J A6DDJ K6DDJ *4** ** ** ** ** *IIU *U T A", 22)

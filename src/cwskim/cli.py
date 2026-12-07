@@ -20,9 +20,9 @@ import sys
 import time
 
 from . import bandplan, evaluate, sources, synth
-from .skimmer import Channel, Skimmer
-from .web import channel_rows
+from .skimmer import Skimmer
 from .spotter import Spot
+from .web import channel_rows
 
 # Receiver centre per band: the CW segment sits inside +-80 kHz at 192 ksps.
 BAND_CENTERS = {"160": 1.830e6, "80": 3.540e6, "40": 7.040e6, "30": 10.120e6, "20": 14.060e6,

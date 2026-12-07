@@ -1,5 +1,4 @@
 """Several bands in worker processes (spawn, as on Windows)."""
-import numpy as np
 
 from cwskim import synth
 from cwskim.parallel import BandConfig, ParallelSkimmer
