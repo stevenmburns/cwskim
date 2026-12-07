@@ -1,0 +1,158 @@
+"""Skim several bands at once, one worker process per band.
+
+Each band's work is independent, but Python runs one thread of Python code at
+a time, so bands skimmed in one process share one core. Here the main process
+keeps the radio and hands each band's IQ blocks to its own worker over a
+bounded queue. Workers send back spots as they happen, plus once a second a
+snapshot of their channels and how far behind real time they are, and (for
+the browser view) waterfall rows.
+
+A full queue drops that band's block, not the others', so one slow band
+can't hold up the rest. Workers start with the "spawn" method, the only one
+Windows has, and the same everywhere else.
+"""
+from __future__ import annotations
+
+import dataclasses
+import multiprocessing as mp
+import queue
+import time
+from typing import Callable
+
+import numpy as np
+
+
+@dataclasses.dataclass
+class BandConfig:
+    name: str
+    fs: float
+    center_hz: float
+    all_calls: bool = False
+    exclude: list | None = None
+    rows: bool = False                 # send waterfall rows (for the browser view)
+
+
+@dataclasses.dataclass
+class BandState:
+    """What the main process knows about a band, from its worker's messages."""
+    config: BandConfig
+    sent_s: float = 0.0                # stream time that arrived for this band
+    done_s: float = 0.0                # stream time the worker has processed
+    dropped: int = 0                   # blocks dropped because the worker's queue was full
+    dropped_s: float = 0.0             # their length
+    channels: list = dataclasses.field(default_factory=list)   # web.channel_rows() snapshot
+    spots: int = 0
+
+    @property
+    def behind_s(self) -> float:
+        return max(0.0, self.sent_s - self.dropped_s - self.done_s)
+
+
+def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
+    """One band: feed blocks to a Skimmer, report spots, snapshots and rows."""
+    from .skimmer import Skimmer
+    from .web import RowMaker, channel_rows
+
+    sk = Skimmer(cfg.fs, cfg.center_hz, all_calls=cfg.all_calls, exclude=cfg.exclude,
+                 on_spot=lambda s: outq.put(("spot", i, s)))
+    if cfg.rows:
+        sk.on_frames = RowMaker(sk, lambda px: outq.put(("row", i, px)))
+    last = 0.0
+    while True:
+        x = inq.get()
+        if x is None:
+            break
+        sk.process(x)
+        outq.put(("prog", i, sk.now))
+        if sk.now - last >= 1.0:
+            last = sk.now
+            outq.put(("snap", i, sk.now, channel_rows(sk)))
+    outq.put(("snap", i, sk.now, channel_rows(sk)))
+    outq.put(("done", i, len(sk.spots)))
+
+
+class ParallelSkimmer:
+    """Runs one worker per band. Call feed() with each list of per-band blocks,
+    and poll() often to handle what the workers send back."""
+
+    def __init__(self, configs: list[BandConfig], on_spot: Callable | None = None,
+                 on_row: Callable[[int, bytes], None] | None = None,
+                 on_channels: Callable[[int, list], None] | None = None,
+                 queue_s: float = 5.0, block_s: float = 0.1, drop: bool = True):
+        """drop: when a worker's queue is full, drop its block (live radio) or wait for it
+        (recordings and tests, which arrive faster than real time)."""
+        ctx = mp.get_context("spawn")
+        self.bands = [BandState(c) for c in configs]
+        self.on_spot, self.on_row, self.on_channels = on_spot, on_row, on_channels
+        depth = max(4, int(queue_s / block_s))
+        self.inqs = [ctx.Queue(maxsize=depth) for _ in configs]
+        self.outq = ctx.Queue()
+        self.procs = [ctx.Process(target=_worker, args=(i, c, self.inqs[i], self.outq), daemon=True)
+                      for i, c in enumerate(configs)]
+        for p in self.procs:
+            p.start()
+        self._done = set()
+        self.drop = drop
+
+    def feed(self, blocks: list[np.ndarray]) -> None:
+        for i, (b, x) in enumerate(zip(self.bands, blocks)):
+            b.sent_s += len(x) / b.config.fs
+            x = np.ascontiguousarray(x, dtype=np.complex64)
+            if not self.drop:
+                while True:
+                    try:
+                        self.inqs[i].put(x, timeout=0.1)
+                        break
+                    except queue.Full:
+                        self.poll()            # keep draining results while we wait
+                continue
+            try:
+                self.inqs[i].put_nowait(x)
+            except queue.Full:
+                b.dropped += 1
+                b.dropped_s += len(x) / b.config.fs
+
+    def poll(self, timeout: float = 0.0) -> None:
+        """Handle every message waiting from the workers."""
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                msg = self.outq.get(timeout=max(0.0, end - time.monotonic())) if timeout else self.outq.get_nowait()
+            except queue.Empty:
+                return
+            kind, i = msg[0], msg[1]
+            b = self.bands[i]
+            if kind == "spot":
+                b.spots += 1
+                if self.on_spot:
+                    self.on_spot(msg[2])
+            elif kind == "row":
+                if self.on_row:
+                    self.on_row(i, msg[2])
+            elif kind == "prog":
+                b.done_s = msg[2]
+            elif kind == "snap":
+                b.done_s = msg[2]
+                b.channels = msg[3]
+                if self.on_channels:
+                    self.on_channels(i, msg[3])
+            elif kind == "done":
+                self._done.add(i)
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Let the workers finish what they have queued, then stop them."""
+        for q in self.inqs:
+            try:
+                q.put(None, timeout=1.0)
+            except queue.Full:
+                pass
+        end = time.monotonic() + timeout
+        while len(self._done) < len(self.procs) and time.monotonic() < end:
+            self.poll(timeout=0.2)
+        for p in self.procs:
+            p.join(timeout=max(0.1, end - time.monotonic()))
+            if p.is_alive():
+                p.terminate()
+
+    def status(self) -> str:
+        return "  ".join(f"{b.config.name}: {b.behind_s:.1f} s behind, {b.dropped} dropped" for b in self.bands)
