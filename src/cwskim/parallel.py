@@ -78,6 +78,7 @@ def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
         if sk.now - last >= 1.0:
             last = sk.now
             outq.put(("snap", i, sk.now, channel_rows(sk)))
+    sk.flush()
     outq.put(("snap", i, sk.now, channel_rows(sk)))
     outq.put(("done", i, len(sk.spots)))
 

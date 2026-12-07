@@ -136,6 +136,20 @@ def cmd_synth(a: argparse.Namespace) -> None:
     print(f"wrote {a.out} ({len(iq) / a.fs:g} s, {len(st)} stations) and {truth}")
 
 
+def _recording_start(path: str) -> float:
+    """Unix time a recording started: from the name `cwskim hl2 --record` gives it
+    (..._20261207_213940Z.wav), else the file's modification time (when it ended)
+    less its length."""
+    import calendar
+    import wave
+    m = re.search(r"(\d{8})_(\d{6})Z", os.path.basename(path))
+    if m:
+        return float(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+    with wave.open(path, "rb") as w:
+        length = w.getnframes() / w.getframerate()
+    return os.path.getmtime(path) - length
+
+
 def cmd_file(a: argparse.Namespace) -> None:
     if a.center is None:          # recordings made by `cwskim hl2 --record` carry it in the name
         m = re.search(r"_(\d{6,9})Hz_", os.path.basename(a.wav))
@@ -144,7 +158,7 @@ def cmd_file(a: argparse.Namespace) -> None:
         a.center = float(m.group(1))
     fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
     a._telnet_server = server = _server(a)
-    sk = Skimmer(fs, a.center, start_time=os.path.getmtime(a.wav), on_spot=_printer(a.call, server),
+    sk = Skimmer(fs, a.center, start_time=_recording_start(a.wav), on_spot=_printer(a.call, server),
                  all_calls=a.all_calls, exclude=_exclude(a))
     _say_excluded(a, a.center, fs)
     wf = None
@@ -163,6 +177,7 @@ def cmd_file(a: argparse.Namespace) -> None:
                 view.tick()
     except KeyboardInterrupt:
         pass
+    sk.flush()
     print(f"\n{sk.now:.0f} s of IQ at {fs / 1e3:g} ksps in {time.time() - t0:.1f} s; "
           f"{len(sk.channels)} channels open ({sum(c.junk for c in sk.channels.values())} judged not CW), "
           f"{len(sk.spots)} spots")

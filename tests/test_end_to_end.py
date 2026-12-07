@@ -76,3 +76,46 @@ def test_rtty_next_to_cw_is_not_decoded_or_spotted():
     assert [s.call for s in sk.spots] == ["K1ABC"]
     shown = [c for c in sk.channels.values() if not c.junk and c.text.strip() and abs(c.offset_hz - 4085) < 400]
     assert shown == [], [(c.offset_hz, c.text[-60:]) for c in shown]
+
+
+def test_held_spot_carries_the_snr_from_while_it_was_keying():
+    """A station sends one CQ and listens. Its spot comes out after the 15 s hold,
+    when the decoder's level has fallen to the noise (-5 dB on the real band)."""
+    fs = 48000
+    st = [synth.Station(call="K1ABC", offset_hz=1000.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC",
+                        jitter=0.0, gap_s=60.0, start_s=1.0)]
+    iq = synth.render(st, fs, 30, seed=6)
+    sk = Skimmer(fs, 7.0e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    assert [s.call for s in sk.spots] == ["K1ABC"]
+    ch = next(iter(sk.channels.values()))
+    assert ch.decoder.snr_db < ch.snr_db - 15     # the stale value the spot must not use
+    assert 15 < sk.spots[0].snr_db < 25
+
+
+def test_call_on_hold_at_end_of_stream_is_flushed():
+    fs = 48000
+    st = [synth.Station(call="K1ABC", offset_hz=1000.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC",
+                        jitter=0.0, gap_s=60.0, start_s=1.0)]
+    iq = synth.render(st, fs, 14, seed=6)
+    sk = Skimmer(fs, 7.0e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    assert sk.spots == []                         # still on hold when the stream ends...
+    sk.flush()
+    assert [s.call for s in sk.spots] == ["K1ABC"]   # ...and reported by the flush
+
+
+def test_three_cw_stations_close_together_are_not_a_wide_signal():
+    """Three stations 200 Hz apart (a QSO next to a CQ, as at 14028 kHz in the replay)
+    all decode; only four or more packed peaks count as one wide signal."""
+    fs = 48000
+    st = [synth.Station(call=c, offset_hz=f, wpm=w, snr_db=s, text=f"CQ TEST {c} {c}", jitter=0.0, gap_s=1.0)
+          for c, f, w, s in (("K6RIM", 1000.0, 24, 22), ("K6DDJ", 1200.0, 28, 18), ("AB2IQG", 1400.0, 20, 20))]
+    iq = synth.render(st, fs, 40, seed=7)
+    sk = Skimmer(fs, 7.0e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    assert {s.call for s in sk.spots} == {"K6RIM", "K6DDJ", "AB2IQG"}
