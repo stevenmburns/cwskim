@@ -49,6 +49,11 @@ IQ ─> short-time FFT ─> power per bin, 200 frames/s ─┬─> detector (eac
    - The same call near the same frequency is spotted at most once every
      ten minutes.
 
+The detector leaves the FT8, FT4, WSPR and JS8 windows alone (`bandplan.py`).
+An FT8 or FT4 signal is a steady tone that transmits for one 15 s or 7.5 s
+slot and stops for the next, so it would otherwise look like a keyed signal,
+open a channel and decode as nonsense. `--keep-digital` turns this off.
+
 ## Try it
 
 ```sh
@@ -134,6 +139,7 @@ would want the work spread over a few processes.
 | `decoder.py` | One signal's envelope to text |
 | `spotter.py` | Callsigns in the text to spots; spot format and duplicate filter |
 | `skimmer.py` | Ties it together: detection, channels, decoding, spotting |
+| `bandplan.py` | Digital-mode windows (FT8, FT4, WSPR, JS8) that aren't skimmed |
 | `evaluate.py` | Scores a run against a synthetic band's answers |
 | `sources.py` | IQ WAV reader, Hermes-Lite 2 Protocol 1 receiver |
 | `telnet.py` | Minimal DX-cluster style spot server |

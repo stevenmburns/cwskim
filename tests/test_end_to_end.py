@@ -40,3 +40,19 @@ def test_spot_frequency_and_center():
     assert abs(sk.spots[0].freq_hz - 7.027e6) < 30
     assert abs(sk.spots[0].wpm - 22) < 3
     assert 15 < sk.spots[0].snr_db < 25
+
+
+def test_digital_windows_are_skipped():
+    # 14.060 MHz centre: one CW station at 14.050, one sitting in the FT8 window (14.074-14.077)
+    fs, center = 48000, 14.060e6
+    st = [synth.Station(call="K1ABC", offset_hz=-10000.0, wpm=25, snr_db=20, text="CQ TEST K1ABC K1ABC", jitter=0.0, gap_s=1.0),
+          synth.Station(call="W2XYZ", offset_hz=15500.0, wpm=25, snr_db=20, text="CQ TEST W2XYZ W2XYZ", jitter=0.0, gap_s=1.0)]
+    iq = synth.render(st, fs, 20, seed=4)
+    calls = {}
+    for exclude in (None, []):
+        sk = Skimmer(fs, center, start_time=0, exclude=exclude)
+        for i in range(0, len(iq), 4800):
+            sk.process(iq[i:i + 4800])
+        calls[exclude is None] = {s.call for s in sk.spots}
+    assert calls[True] == {"K1ABC"}                 # default: the FT8 window is left alone
+    assert calls[False] == {"K1ABC", "W2XYZ"}       # --keep-digital: both

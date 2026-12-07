@@ -16,6 +16,7 @@ from typing import Callable
 
 import numpy as np
 
+from .bandplan import digital_windows
 from .channelizer import Stft
 from .decoder import CwDecoder
 from .spotter import CallTracker, Spot, SpotFilter
@@ -37,6 +38,7 @@ class Skimmer:
                  frame_rate: float = 200.0, detect_db: float = 6.0, keyed_db: float = 6.0,
                  history_s: float = 2.5, detect_every_s: float = 1.0, idle_close_s: float = 30.0,
                  start_time: float | None = None, all_calls: bool = False,
+                 exclude: list[tuple[float, float]] | None = None,
                  on_spot: Callable[[Spot], None] | None = None,
                  on_text: Callable[[Channel, str], None] | None = None,
                  on_frames: Callable[[np.ndarray], None] | None = None):
@@ -62,6 +64,17 @@ class Skimmer:
         # Keep away from the band edges, where the receiver's own filter rolls off.
         guard = int(0.04 * self.stft.n)
         self.usable = slice(guard, self.stft.n - guard)
+        # Bins where no channel opens: the band edges, and frequency ranges to leave
+        # alone (by default the FT8/FT4/WSPR/JS8 windows; see bandplan.py).
+        if exclude is None:
+            exclude = [(lo, hi) for _, lo, hi in digital_windows()]
+        self.exclude = exclude
+        freqs = center_hz + self.stft.bin_offset_hz(np.arange(self.stft.n))
+        half = self.stft.bin_hz
+        self.allowed = np.zeros(self.stft.n, dtype=bool)
+        self.allowed[self.usable] = True
+        for lo, hi in exclude:
+            self.allowed &= ~((freqs + half > lo) & (freqs - half < hi))
 
     @property
     def now(self) -> float:
@@ -91,9 +104,7 @@ class Skimmer:
         p90 = np.percentile(h, 90, axis=0)
         p10 = np.percentile(h, 10, axis=0)
         floor = float(np.median(p90[self.usable]))
-        mask = np.zeros(self.stft.n, dtype=bool)
-        mask[self.usable] = True
-        cand = mask & (p90 > floor * 10 ** (self.detect_db / 10)) & (p90 > p10 * 10 ** (self.keyed_db / 10))
+        cand = self.allowed & (p90 > floor * 10 ** (self.detect_db / 10)) & (p90 > p10 * 10 ** (self.keyed_db / 10))
         # local maxima only (within +-2 bins)
         padded = np.pad(p90, 2, constant_values=0)
         local_max = np.ones(self.stft.n, dtype=bool)

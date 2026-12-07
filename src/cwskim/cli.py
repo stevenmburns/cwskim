@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-from . import evaluate, sources, synth
+from . import bandplan, evaluate, sources, synth
 from .skimmer import Channel, Skimmer
 from .spotter import Spot
 
@@ -152,7 +152,8 @@ def cmd_file(a: argparse.Namespace) -> None:
     fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
     a._telnet_server = server = _server(a)
     sk = Skimmer(fs, a.center, start_time=os.path.getmtime(a.wav), on_spot=_printer(a.call, server),
-                 all_calls=a.all_calls)
+                 all_calls=a.all_calls, exclude=_exclude(a))
+    _say_excluded(a, a.center, fs)
     wf = None
     if a.plot:
         from .plot import WaterfallRecorder
@@ -195,7 +196,10 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     print(f"HL2 {r['ip']} gateware {r['gateware']}, {r['receivers']} receivers; bands {', '.join(bands)} m")
     a._telnet_server = server = _server(a)
     on_spot = _printer(a.call, server)
-    skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls) for b in bands]
+    skimmers = [Skimmer(a.rate, BAND_CENTERS[b], on_spot=on_spot, all_calls=a.all_calls, exclude=_exclude(a))
+                for b in bands]
+    for b in bands:
+        _say_excluded(a, BAND_CENTERS[b], a.rate)
     view = _web(a, [(f"{b} m", sk) for b, sk in zip(bands, skimmers)])
     src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
     recorders = []
@@ -228,6 +232,19 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         print(f"stopped; {sum(len(sk.spots) for sk in skimmers)} spots, {src.dropped} dropped blocks or packets")
 
 
+def _exclude(a: argparse.Namespace):
+    """None: the default digital windows. []: nothing excluded."""
+    return [] if getattr(a, "keep_digital", False) else None
+
+
+def _say_excluded(a: argparse.Namespace, center: float, fs: float) -> None:
+    if getattr(a, "keep_digital", False):
+        return
+    w = bandplan.windows_in(center, 0.92 * fs)
+    if w:
+        print("not skimming " + ", ".join(f"{n} {lo / 1e3:.1f}-{hi / 1e3:.1f}" for n, lo, hi in w) + " kHz")
+
+
 def _server(a: argparse.Namespace):
     if not getattr(a, "telnet", 0):
         return None
@@ -252,6 +269,8 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--call", default="N0CALL", help="your call, shown as the spotter")
         p.add_argument("--telnet", type=int, default=0, help="also serve spots on this TCP port")
         p.add_argument("--all-calls", action="store_true", help="spot every repeated call, not only CQs")
+        p.add_argument("--keep-digital", action="store_true",
+                       help="also look for CW in the FT8/FT4/WSPR/JS8 windows (skipped by default)")
 
     p = sub.add_parser("demo", help="decode a synthetic band and score the result")
     band_args(p)
