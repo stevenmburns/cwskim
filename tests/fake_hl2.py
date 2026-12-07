@@ -74,11 +74,15 @@ class FakeHL2:
                     self._host_packet(pkt)
             except socket.timeout:
                 pass
+            except OSError:
+                if self._stop.is_set():
+                    return
+                raise
             if not self.streaming or self.host is None:
                 continue
             # keep up with real time
             due = int((time.monotonic() - t0) * self.fs)
-            while pos + 2 * nsamp <= min(due, n):
+            while pos + 2 * nsamp <= min(due, n) and not self._stop.is_set():
                 frames = []
                 for _ in range(2):
                     body = bytearray()
@@ -90,5 +94,10 @@ class FakeHL2:
                         body += b"\x00\x00"
                     frames.append(b"\x7f\x7f\x7f" + bytes(5) + bytes(body) + bytes(504 - len(body)))
                     pos += nsamp
-                self.sock.sendto(b"\xef\xfe\x01\x06" + struct.pack("!I", seq) + frames[0] + frames[1], self.host)
+                try:
+                    self.sock.sendto(b"\xef\xfe\x01\x06" + struct.pack("!I", seq) + frames[0] + frames[1], self.host)
+                except OSError:                  # socket closed at teardown (WinError 10038 on Windows)
+                    if self._stop.is_set():
+                        return
+                    raise
                 seq += 1
