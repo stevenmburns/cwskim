@@ -157,9 +157,17 @@ class Skimmer:
         # already open stay open; if one is a wide signal, looks_like_junk quiets it.
         wide = {k for k in accepted if sum(abs(k - j) <= self.wide_bins for j in accepted) >= 4}
         for k in accepted:
-            if k in wide or any(abs(k - b) <= 3 for b in self.channels):
+            if k in wide:
                 continue
-            self._open(k, p90)
+            near = [b for b in self.channels if abs(k - b) <= 3]
+            # A channel that opened off-centre (on the skirt of a signal, or on noise next to
+            # it) would otherwise hold the slot for good: move it to a peak 6 dB stronger.
+            if near and all(b != k and p90[k] > 4 * p90[b] for b in near):
+                for b in near:
+                    self._close(b)
+                near = []
+            if not near:
+                self._open(k, p90)
         for b, ch in list(self.channels.items()):
             if ch.decoder.idle_seconds() > self.idle_close_s and self.now - ch.opened > self.idle_close_s:
                 self._close(b)

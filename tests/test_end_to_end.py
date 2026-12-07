@@ -119,3 +119,20 @@ def test_three_cw_stations_close_together_are_not_a_wide_signal():
         sk.process(iq[i:i + 4800])
     sk.flush()
     assert {s.call for s in sk.spots} == {"K6RIM", "K6DDJ", "AB2IQG"}
+
+
+def test_off_centre_channel_gives_way_to_the_real_signal():
+    """c15 at 21019.0: a channel opened 94 Hz low, on junk beside JM7OLW, and held the
+    slot for good. A peak 6 dB stronger within 3 bins now takes the channel over."""
+    fs = 48000
+    sk = Skimmer(fs, 7.0e6, start_time=0)
+    # first a weak keyed signal three bins low, then a strong station at the real frequency
+    weak = [synth.Station(call="W2XYZ", offset_hz=1000.0 - 3 * sk.stft.bin_hz, wpm=25, snr_db=10,
+                          text="E E E E E E E E E E E E", jitter=0.0, gap_s=0.5, start_s=0.2)]
+    strong = [synth.Station(call="JM7OLW", offset_hz=1000.0, wpm=24, snr_db=28, text="CQ CQ DX JM7OLW JM7OLW K",
+                            jitter=0.0, gap_s=1.0, start_s=0.2)]
+    iq = np.concatenate([synth.render(weak, fs, 8, seed=11), synth.render(strong, fs, 40, seed=12)])
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    assert "JM7OLW" in {s.call for s in sk.spots}

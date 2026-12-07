@@ -3,11 +3,11 @@ import socket
 import time
 
 import pytest
-from fake_hl2 import FakeHL2
 
 from cwskim import sources, synth
 from cwskim.cli import BAND_CENTERS
 from cwskim.skimmer import Skimmer
+from fake_hl2 import FakeHL2
 
 
 def port_free(port: int) -> bool:
