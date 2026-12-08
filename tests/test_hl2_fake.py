@@ -24,7 +24,7 @@ def port_free(port: int) -> bool:
 @pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
 def test_live_path_against_fake_radio(tmp_path):
     fs, seconds = 48000, 40
-    st40 = [synth.Station(call="K1ABC", offset_hz=2000.0, wpm=28, snr_db=20, text="CQ TEST K1ABC K1ABC",
+    st40 = [synth.Station(call="K1ABC", offset_hz=-2000.0, wpm=28, snr_db=20, text="CQ TEST K1ABC K1ABC",
                           jitter=0.0, gap_s=0.5, start_s=0.3)]
     st20 = [synth.Station(call="DL2XYZ", offset_hz=-6000.0, wpm=24, snr_db=20, text="CQ CQ DE DL2XYZ DL2XYZ K",
                           jitter=0.0, gap_s=0.5, start_s=0.3)]
@@ -56,7 +56,7 @@ def test_live_path_against_fake_radio(tmp_path):
         assert struct_freq(radio.regs[0x03]) == int(freqs[1])
         assert radio.regs[0x0A][3] == 0x40 | 32                          # LNA 20 dB
     spots = [(s.call, round(s.freq_hz / 100)) for sk in sks for s in sk.spots]
-    assert ("K1ABC", round((freqs[0] + 2000) / 100)) in spots
+    assert ("K1ABC", round((freqs[0] - 2000) / 100)) in spots
     assert ("DL2XYZ", round((freqs[1] - 6000) / 100)) in spots
     fs2, blocks = sources.read_iq_wav(str(tmp_path / "rx.wav"))
     assert fs2 == fs and sum(len(b) for b in blocks) > 5 * fs
