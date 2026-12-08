@@ -456,3 +456,17 @@ def test_call_glued_round_de_comes_apart():
     from cwskim.spotter import unglue
     assert unglue("N8JMHDEKW5CW5NN") == ["N8JMH", "DE", "KW5CW", "5NN"]
     assert unglue("KQ4MVWDEKW5CW") == ["KQ4MVW", "DE", "KW5CW"]
+
+
+def test_cut_short_copy_of_a_call_spotted_nearby_is_dropped():
+    # rule (b) spotted KI5O beside KI5OEZ and PY1I beside PY1LOG
+    from cwskim.spotter import truncation
+    assert truncation("KI5O", "KI5OEZ") and truncation("PY1I", "PY1LOG") and truncation("K1M", "K1RM")
+    assert not truncation("KI5OEZ", "KI5O") and not truncation("W1A", "N1ABC") and not truncation("K1AB", "K2ABC")
+    f = SpotFilter()
+
+    def mk(call, t, hz):
+        return Spot(time=t, freq_hz=hz, call=call, snr_db=20, wpm=25, kind="CQ")
+    assert f.accept(mk("PY1LOG", 0, 21016900))
+    assert not f.accept(mk("PY1I", 60, 21016900))
+    assert f.accept(mk("PY1I", 60, 21030000))          # somewhere else: maybe another station
