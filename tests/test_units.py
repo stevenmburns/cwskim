@@ -331,3 +331,44 @@ def test_the_station_answering_a_cq_is_not_spotted():
     assert "KU2O" not in spots_from(" CQ CM PO DE N7M N7MEB KU2O KF 2O? KU2O KU2O X 57N N TBK RR ")
     assert "VA3TEW" not in spots_from("RQ CQCQN KI5O E Z VA 3TEW VA 3 ? VA3TEW AA E ER SEKIESOEZ 5NN 5NN TX TX "
                                       "CQ CQ KI5O E Z VA3TEW ")
+
+
+# --- decoder: W1AW's stretched spacing and fast flutter --------------------------------
+
+def shaped_envelope(text: str, wpm: float, char_gap: float = 3, word_gap: float = 7, flutter_db: float = 0.0,
+                    level: float = 300.0, fr: float = 200.0, seed: int = 0) -> np.ndarray:
+    """Envelope of `text` with chosen gaps (in dits) and a random level per element
+    (uniform within +-flutter_db), over a noise floor of about 1."""
+    rng = np.random.default_rng(seed)
+    unit = morse.unit_seconds(wpm) * fr
+    env = [np.zeros(int(4 * unit))]
+    for down, n in morse.to_elements(text):
+        if down:
+            amp = level * 10 ** (rng.uniform(-flutter_db, flutter_db) / 20)
+            env.append(np.full(int(round(n * unit)), amp))
+        else:
+            n = {3: char_gap, 7: word_gap}.get(n, n)
+            env.append(np.zeros(int(round(n * unit))))
+    env.append(np.zeros(int(20 * unit)))
+    noise = np.abs(rng.standard_normal(sum(map(len, env))) + 1j * rng.standard_normal(sum(map(len, env)))) / np.sqrt(2)
+    return np.concatenate(env) + noise
+
+
+def decode(env: np.ndarray) -> str:
+    d = CwDecoder(200.0)
+    return "".join(d.feed(env[i:i + 20], noise_rms=1.0) for i in range(0, len(env), 20))
+
+
+W1AW_TEXT = "THREE HAMS CROSSED LAKE SUPERIOR FOR PARKS ON THE AIR = QST DE W1AW = NOW 10 WPM"
+
+
+def test_farnsworth_spacing_keeps_words_together():
+    # W1AW's 10 WPM practice: 14 WPM characters, 6.6-dit character gaps, 15.5-dit word gaps
+    out = decode(shaped_envelope(W1AW_TEXT + " " + W1AW_TEXT, 14, char_gap=6.6, word_gap=15.5))
+    assert W1AW_TEXT in " ".join(out.split())
+
+
+def test_flutter_on_a_strong_signal_loses_no_elements():
+    # 50 dB, element levels jumping up to 14 dB apart
+    out = decode(shaped_envelope(W1AW_TEXT + " " + W1AW_TEXT, 18, flutter_db=7.0, seed=3))
+    assert W1AW_TEXT in " ".join(out.split())

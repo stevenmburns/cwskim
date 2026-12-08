@@ -4,11 +4,12 @@ The input is the amplitude of one channel, one value per frame (5 ms by
 default). The steps:
 
 1. Levels. The noise level comes from the band (the channelizer's median
-   bin). The key-down level is the largest value over the last few dits, so
-   it follows fading. If the last six seconds never rise well above the
+   bin). The key-down level is the largest value over about the last
+   element, so it follows fading and flutter. If the last six seconds never rise well above the
    noise, the decoder stays silent.
 2. Key state. A light moving average, then two thresholds with hysteresis
-   turn the envelope into key up / key down.
+   turn the envelope into key up / key down. The key-down level follows each
+   element, so fast flutter doesn't drop the weaker ones.
 3. Runs. Consecutive frames with the same state make a run. A run shorter
    than a third of a dit between two runs of the other state is a glitch
    (noise or a fade) and is merged away.
@@ -16,8 +17,10 @@ default). The steps:
    about 1:3 apart. Splitting them (Otsu's method on log length) gives the
    dit length, which adapts as the operator speeds up or slows down.
 5. Symbols. A mark under two dits is a dit, otherwise a dah. A gap under two
-   dits is inside a character, under five ends the character, longer ends the
-   word. Characters come from the Morse table.
+   dits is inside a character. Longer gaps fall into two groups, character
+   gaps and word gaps (3 and 7 dits by the book, stretched by many senders),
+   split the same way as the marks; the boundary between them ends words.
+   Characters come from the Morse table.
 
 All of it runs on blocks of frames, so a channel costs a few array operations
 per block plus a little Python per mark.
@@ -32,6 +35,17 @@ from . import morse
 
 RAYLEIGH_MEAN = 0.8862          # mean amplitude of complex noise with unit rms
 SMOOTH_DITS = 0.75              # envelope moving average, in dits
+LOCAL_DITS = 1.5                # key-down level: the largest value over this many dits
+FLOOR = 0.15                    # ...but not below this fraction of the six-second level,
+FLOOR_NOISE = 8.0               # nor below 45% of it unless that is over this many times the noise
+
+
+def thresholds(local: np.ndarray, noise: float) -> tuple[np.ndarray, np.ndarray]:
+    """Key-down (hi) and key-up (lo) thresholds: 55% and 40% of the way from the
+    noise to the key-down level. Halfway up the edge is where the timing is right:
+    the channelizer's window smears each edge over about 20 ms, and a lower
+    threshold would stretch marks and swallow the gaps between them."""
+    return noise + 0.55 * (local - noise), noise + 0.40 * (local - noise)
 
 
 class CwDecoder:
@@ -43,12 +57,15 @@ class CwDecoder:
         self.hist_len = int(6 * frame_rate)
         self.tail = np.zeros(0, dtype=np.float32)
         self.sm_hist = np.zeros(0, dtype=np.float32)
+        self.sm_wait = np.zeros(0, dtype=np.float32)     # smoothed frames not yet decided
         self.state = 0                # key state at the end of the last block
         self.run = 0                  # length of the run still open
         self.pending: list[list[int]] = []   # finished runs waiting for glitch checks
         self.flushed = False          # the open space already ended the character/word
         self.symbol = ""
         self.marks: collections.deque[float] = collections.deque(maxlen=40)
+        self.gaps: collections.deque[float] = collections.deque(maxlen=40)   # gaps over 2 dits, in dits
+        self.word_dits = 5.0          # a gap this long (in dits) ends a word
         self.frame = 0                # frames seen
         self.last_mark = -10 ** 9     # frame of the last key-down
         self.sig = 0.0
@@ -92,24 +109,32 @@ class CwDecoder:
         self.tail = x[-16:] if len(x) >= 16 else x
 
         # Key-down level, frame by frame: the largest smoothed value over the last
-        # six dits, so the thresholds follow fading. It never drops below 45%
-        # of the level over the last six seconds, so the gaps between words don't
-        # pull it down into the noise.
-        w = max(2, int(round(6 * self.dit)))
+        # LOCAL_DITS, about one element, so each element is timed against its own
+        # level. Strong signals flutter: on W1AW at 50 dB, elements jumped 6-14 dB
+        # from one to the next, and a level held over six dits missed 5-11% of them.
+        # It never drops below 45% of the level over the last six seconds, so the
+        # gaps don't key on noise, except on strong signals, where noise is far
+        # below: there it may drop to FLOOR, but not under FLOOR_NOISE x the noise.
+        # An element's smoothed edge rises over `span` frames, so the decision for a
+        # frame waits that long: the key-down level then includes the top of the
+        # element being keyed, and it keys halfway up its own edge, not at the floor.
+        w = max(2, int(round(LOCAL_DITS * self.dit)))
+        buf = np.concatenate([self.sm_wait, sm])
+        n = max(0, len(buf) - span)              # frames decided now
         past = self.sm_hist[-(w - 1):]
-        pad = np.full(w - 1 - len(past), sm[0] if len(sm) else 0, np.float32)
-        y = np.concatenate([pad, past, sm])
-        local = np.lib.stride_tricks.sliding_window_view(y, w).max(axis=1)
+        pad = np.full(w - 1 - len(past), buf[0] if len(buf) else 0, np.float32)
+        z = np.concatenate([pad, past, buf])
+        local = np.lib.stride_tricks.sliding_window_view(z, w + span).max(axis=1)[:n] if n else buf[:0]
+        sm, self.sm_wait = buf[:n], buf[n:]
         self.sm_hist = np.concatenate([self.sm_hist, sm])[-400:]
-        local = np.maximum(local, max(0.45 * long_sig, 3.2 * self.noise))
+        local = np.maximum(local, max(FLOOR * long_sig, min(0.45 * long_sig, FLOOR_NOISE * self.noise), 3.2 * self.noise))
 
         # Key state with hysteresis: above hi is down, below lo is up, between keeps the last state.
         if self.valid and len(sm):
-            hi = self.noise + 0.55 * (local - self.noise)
-            lo = self.noise + 0.40 * (local - self.noise)
+            hi, lo = thresholds(local, self.noise)
             code = np.where(sm > hi, 1, np.where(sm < lo, 0, -1))
         else:
-            code = np.zeros(len(amp), dtype=int)
+            code = np.zeros(len(sm), dtype=int)
         state = self._hold(code, self.state)
 
         # Runs: where the state changes, a run ends.
@@ -122,12 +147,12 @@ class CwDecoder:
             self.run = 0
             pos = e
         self.run += len(state) - pos
-        self.frame += len(amp)
+        self.frame += len(sm)
         if np.any(state):
             self.last_mark = self.frame - (len(state) - 1 - int(np.flatnonzero(state)[-1]))
 
         # A long open gap ends the character and then the word without waiting for the next mark.
-        if self.state == 0 and not self.flushed and self.run > 5 * self.dit:
+        if self.state == 0 and not self.flushed and self.run > max(5.0, self.word_dits) * self.dit:
             out.extend(self._drain(force=True))
             out.append(self._end_char())
             out.append(" ")
@@ -146,6 +171,8 @@ class CwDecoder:
     def _finish_run(self, state: int, length: int) -> list[str]:
         if state == 0 and self.flushed:      # this gap already ended the word
             self.flushed = False
+            self.gaps.append(length / self.dit)
+            self._update_spacing()
             return []
         self.pending.append([state, length])
         return self._drain()
@@ -177,9 +204,37 @@ class CwDecoder:
             return []
         if length < 2 * self.dit:
             return []
-        if length < 5 * self.dit:
+        self.gaps.append(length / self.dit)
+        self._update_spacing()
+        if length < self.word_dits * self.dit:
             return [self._end_char()]
         return [self._end_char(), " "]
+
+    def _update_spacing(self) -> None:
+        """Where a character gap ends and a word gap begins. Standard spacing is 3 and
+        7 dits, but many senders stretch the gaps: W1AW's slow practice sends 14 WPM
+        characters with 6.6-dit character gaps and 15-dit word gaps (Farnsworth), and
+        a fixed 5-dit split made every letter a word. So split the recent gaps longer
+        than 2 dits into two groups, like the marks, and put the boundary between them."""
+        g = [x for x in self.gaps if x < 25]      # not the pauses between overs
+        if len(g) < 8:
+            return
+        d = np.log(np.sort(np.asarray(g)))
+        best, split = -1.0, 0
+        for i in range(2, len(d) - 1):           # at least two gaps in each group
+            between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
+            if between > best:
+                best, split = between, i
+        if not split:
+            return
+        char, word = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+        if word / char >= 1.8:
+            target = float(np.clip(min(np.sqrt(char * word), 1.75 * char), 4.0, 14.0))
+        elif char > 5.5:                          # one group, all stretched: letters spaced out
+            target = float(np.clip(1.6 * char, 5.0, 14.0))
+        else:
+            target = 5.0
+        self.word_dits = 0.7 * self.word_dits + 0.3 * target
 
     def _end_char(self) -> str:
         if not self.symbol:

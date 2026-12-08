@@ -61,7 +61,11 @@ def looks_like_junk(text: str, wpm: float) -> bool:
         return False
     short = sum(c in SHORT_SYMBOLS for c in recent) / len(recent)
     unknown = recent.count("*") / len(recent)
-    return short >= 0.7 or unknown >= 0.2
+    # English and call text is about 40% short symbols, and a weak but real signal
+    # decodes with under 10% *s. RTTY's random bits come out as mostly short symbols
+    # with some *s; a decoder that follows each element's level makes them look a
+    # little more like letters, so take the two together as well as each alone.
+    return short >= 0.7 or unknown >= 0.2 or (short >= 0.6 and unknown >= 0.1)
 
 
 class Skimmer:
