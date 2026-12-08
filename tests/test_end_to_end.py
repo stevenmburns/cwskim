@@ -209,3 +209,37 @@ def test_two_single_cqs_minutes_apart_are_spotted():
     sk.flush()
     assert len(opened) == 2                        # the first channel closed before the second CQ
     assert [s.call for s in sk.spots] == ["KB5YZY"]
+
+
+def test_score_against_rbn(tmp_path, capsys):
+    """cwskim score on a recording and an RBN day file: a confirmed spot, a miss with no
+    channel, a garbled miss, and our spot RBN never had."""
+    from cwskim import cli
+    fs, center = 48000, 14.03e6
+    st = [synth.Station(call="K1ABC", offset_hz=-5000.0, wpm=24, snr_db=20, text="CQ CQ DE K1ABC K1ABC K",
+                        jitter=0.0, gap_s=1.0, start_s=0.5),
+          synth.Station(call="W9XYZ", offset_hz=6000.0, wpm=24, snr_db=20, text="CQ CQ DE W9XYZ W9XYZ K",
+                        jitter=0.0, gap_s=1.0, start_s=0.8)]
+    wav = tmp_path / f"hl2_20m_{int(center)}Hz_48k_20261207_204739Z.wav"
+    synth.write_iq_wav(str(wav), synth.render(st, fs, 40, seed=4), fs)
+    rows = ["callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode",
+            "S1,K,NA,14025.0,20m,K1ABC,K,NA,CQ,20,2026-12-07 20:47:50,24,CW",      # we spot it: confirmed
+            "S2,K,NA,14025.1,20m,K1ABC,K,NA,CQ,18,2026-12-07 20:48:05,24,CW",
+            "S1,K,NA,14012.0,20m,VE3AAA,VE,NA,CQ,9,2026-12-07 20:48:00,22,CW",    # nothing there: no channel
+            "S1,K,NA,14036.0,20m,W9XYQ,K,NA,CQ,15,2026-12-07 20:48:00,24,CW",     # one letter off what we copy
+            "S1,K,NA,14020.0,20m,OUT1,K,NA,CQ,15,2026-12-07 21:30:00,24,CW",      # after the recording
+            "S1,K,NA,14100.0,20m,LU4AA,LU,SA,NCDXF B,7,2026-12-07 20:48:00,19,CW",  # a beacon
+            "S1,K,NA,14040.0,20m,RTTY1,K,NA,CQ,15,2026-12-07 20:48:00,45,RTTY"]
+    rbn = tmp_path / "20261207.csv"
+    rbn.write_text("\n".join(rows) + "\n")
+    out_json = tmp_path / "s.json"
+    cli.main(["score", str(wav), "--json", str(out_json)])          # finds the RBN file next to the WAV
+    out = capsys.readouterr().out
+    import json
+    r = json.load(open(out_json))["recordings"][0]
+    verdicts = {s["call"]: s["verdict"] for s in r["spots"]}
+    assert verdicts == {"K1ABC": "confirmed", "W9XYZ": "miscopy?"}, out
+    reasons = {m["call"]: m["reason"] for m in r["misses"]}
+    assert reasons == {"VE3AAA": "no channel", "W9XYQ": "garbled"}, out
+    assert "closest 'W9XYZ'" in out
+    assert r["counts"]["rbn calls"] == 3                            # not the late one, the beacon or RTTY
