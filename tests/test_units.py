@@ -602,6 +602,13 @@ def test_score_copied_split_call_but_not_the_start_of_a_longer_one():
     assert not copied("K9UC", "CQ DE K 9 UC X K 9 U N X", {"K9UCX"})
     assert copied("K9UC", "CQ DE K 9 UC K", {"K9UCX"})
     assert not copied("KI5O", "CQ KI5OEZ", {"KI5OEZ"})
+    assert copied("N5NLP", "TU =N5NLPDEWA5ZEG K", set())         # glued to = and DE
+    assert copied("N5NLP", "CQ DEN5NLP K", set())
+    assert copied("K1AYZ", "K1AYZDEW5ZR", set())
+    assert copied("VP2V", "DE VP2V/EE 5NN", set())
+    assert not copied("K9UC", "CQ DE K 9U C U K", {"K9UCX"})      # a lone U after it: unresolved
+    assert copied("K1ABC", "CQ DE K1ABC K", set())
+    assert not copied("W5EW", "CQ W5EWF K", set())                # glued to F: another call
 
 
 def test_score_junk_text_and_closest_word():

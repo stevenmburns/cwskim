@@ -165,19 +165,44 @@ class Transcript:
                        if abs(f - hz) <= NEAR_HZ and t0 <= t <= t1 and (junk or not j))
 
 
+GLUE_BEFORE = ("DE", "=")                     # what the decoder runs into a call ahead of it
+GLUE_AFTER = ("DE", "K", "TU", "5NN", "599", "/", "=")
+
+
 def copied(call: str, text: str, longer: set[str]) -> bool:
-    """The call in the text: as a word, or as consecutive words run together (the
-    decoder splits calls at long gaps: "K 0 H H B"), but not as the start of a
-    longer call that RBN has or we spotted (K9UC in "K 9 UC X")."""
+    """The call in the text: as a word; as consecutive words run together (the
+    decoder splits calls at long gaps: "K 0 H H B"); or inside a word, glued to
+    DE, =, K, TU, 5NN or a / ahead of or after it ("=N5NLPDEWA5ZEG", "DEN5NLP",
+    "VP2V/EE"). Not as the start of a longer call that RBN has or we spotted
+    (K9UC in "K 9 UC X"), and not when a lone character follows that isn't K
+    ("K 9U C U K" is K9UCX with the X garbled)."""
     words = text.split()
     longer = {c for c in longer if len(c) > len(call) and c.startswith(call)}
-    for i in range(len(words)):
+
+    def resolved(after: list[str]) -> bool:
+        ahead = call + "".join(after[:3])
+        if any(ahead.startswith(c) for c in longer):
+            return False
+        return not (after and len(after[0]) == 1 and after[0].isalnum() and after[0] != "K")
+
+    for i, w in enumerate(words):
+        # glued inside one word
+        at = w.find(call)
+        while at >= 0:
+            before, after = w[:at], w[at + len(call):]
+            if before in ("", *GLUE_BEFORE) or before.endswith(GLUE_BEFORE):
+                if after == "" and resolved(words[i + 1:]):
+                    return True
+                if after and after.startswith(GLUE_AFTER) and not any(call + after == c[:len(call + after)]
+                                                                      for c in longer):
+                    return True
+            at = w.find(call, at + 1)
+        # split across words
         joined = ""
         for j in range(i, len(words)):
             joined += words[j]
             if joined == call:
-                ahead = call + "".join(words[j + 1:j + 4])
-                if not any(ahead.startswith(c) for c in longer):
+                if j > i and resolved(words[j + 1:]):
                     return True
                 break
             if not call.startswith(joined):
