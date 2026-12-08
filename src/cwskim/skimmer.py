@@ -38,6 +38,8 @@ class Channel:
 
 SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: tiny symbols, or none at all
 MAX_PLAUSIBLE_WPM = 48
+CQ_MEMORY_S = 600.0     # two single CQ copies of a call this far apart, near one frequency, spot it
+CQ_MEMORY_HZ = 300.0
 DC_TAU_S = 2.0
 
 
@@ -93,6 +95,7 @@ class Skimmer:
         self.history = np.zeros((0, self.stft.n), dtype=np.float32)
         self.channels: dict[int, Channel] = {}
         self.filter = SpotFilter()
+        self.cq_seen: dict[str, list[tuple[float, float]]] = {}   # call -> (time, Hz) of copies in calling position
         self.spots: list[Spot] = []
         self.frames = 0
         self._since_detect = 0
@@ -225,6 +228,7 @@ class Skimmer:
         ch = self.channels.pop(b)
         if not ch.junk and not keep:
             self._spot(ch, ch.tracker.flush(self.now))       # don't lose calls still on hold
+            self._remember(ch)
         if self.on_text and ch.decoder.symbol:
             self.on_text(ch, "\n")
 
@@ -243,12 +247,28 @@ class Skimmer:
         if self.on_text:
             self.on_text(ch, text)
         self._spot(ch, ch.tracker.add_text(text, self.now, tag=(ch.decoder.snr_db, ch.decoder.wpm)))
+        self._remember(ch)
+
+    def _remember(self, ch: Channel) -> None:
+        """Calls copied in calling position, across channels and minutes. A station that
+        sends one clean CQ, listens, and CQs again minutes later (KB5YZY, five minutes
+        apart) never has two copies in one channel's minute, and its channel closes in
+        between. The same call copied cleanly in calling position twice, near the same
+        frequency, is as good as two copies in a row."""
+        copies, ch.tracker.cq_copies = ch.tracker.cq_copies, []
+        f = self.center_hz + ch.offset_hz
+        for call, t in copies:
+            past = [(t0, f0) for t0, f0 in self.cq_seen.get(call, []) if t - t0 < CQ_MEMORY_S]
+            if call not in ch.tracker.worked and any(t - t0 > 5 and abs(f - f0) < CQ_MEMORY_HZ for t0, f0 in past):
+                self._spot(ch, [(call, "CQ")])
+            self.cq_seen[call] = past + [(t, f)]
 
     def flush(self) -> None:
         """End of the stream: report the calls still on hold."""
         for ch in self.channels.values():
             if not ch.junk:
                 self._spot(ch, ch.tracker.flush(self.now))
+                self._remember(ch)
 
     def _spot(self, ch: Channel, calls: list[tuple[str, str]]) -> None:
         for call, kind in calls:
