@@ -430,3 +430,14 @@ def test_offline_decoder_splits_overs_and_finds_each_speed():
     overs = offline.decode(env, 1.0, 200.0)
     assert [t for _, t, _ in overs] == [a, b, a, b]
     assert [round(w / 5) * 5 for _, _, w in overs] == [15, 30, 15, 30]
+
+
+def test_offline_finds_a_station_keyed_for_only_part_of_a_long_recording():
+    # VE3NFN: on air for a minute of a quarter-hour recording; the level taken over
+    # the whole recording was the noise, and nothing was decoded
+    from cwskim import offline
+    env, a, b = qso_envelope()
+    rng = np.random.default_rng(4)
+    quiet = np.abs(rng.normal(0, 0.7, 30 * len(env)) + 1j * rng.normal(0, 0.7, 30 * len(env)))
+    env = np.concatenate([quiet, env]).astype(np.float32)
+    assert a in offline.text_of(offline.decode(env, 1.0, 200.0))
