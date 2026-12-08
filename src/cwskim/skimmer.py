@@ -40,7 +40,6 @@ SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: ti
 MAX_PLAUSIBLE_WPM = 48
 CQ_MEMORY_S = 600.0     # two single CQ copies of a call this far apart, near one frequency, spot it
 CQ_MEMORY_HZ = 300.0
-DC_TAU_S = 2.0
 
 
 def looks_like_junk(text: str, wpm: float) -> bool:
@@ -104,7 +103,6 @@ class Skimmer:
         self.frames = 0
         self._since_detect = 0
         self.noise_power = 1.0
-        self.dc = None                      # the radio's DC offset, tracked over DC_TAU_S
         # Keep away from the band edges, where the receiver's own filter rolls off.
         guard = int(0.04 * self.stft.n)
         self.usable = slice(guard, self.stft.n - guard)
@@ -127,15 +125,6 @@ class Skimmer:
         return self.frames / self.stft.frame_rate
 
     def process(self, iq: np.ndarray) -> None:
-        # The receiver's DC offset is a steady carrier at the centre frequency, strong
-        # enough to bury a station sending a few hertz off it. Take out the slowly varying
-        # mean: a keyed station more than a hertz or so away averages to nothing.
-        m = complex(np.mean(iq)) if len(iq) else 0j
-        if self.dc is None:
-            self.dc = m
-        else:
-            self.dc += (1 - np.exp(-len(iq) / self.stft.fs / DC_TAU_S)) * (m - self.dc)
-        iq = iq - np.complex64(self.dc)
         p = self.stft.process(iq)
         if not len(p):
             return

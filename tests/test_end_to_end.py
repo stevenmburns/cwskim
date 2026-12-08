@@ -178,19 +178,37 @@ def test_runner_and_caller_taking_turns_close_together_keep_one_call_history():
     assert "KB5YZY" in {s.call for s in sk.spots}
 
 
-def test_spur_at_the_centre_frequency_does_not_hide_a_station_on_it():
-    """14060.000, the band centre: the radio's DC offset is a steady carrier there, and
-    W5EWF and KD0V, sending a few hertz away, were lost under it."""
+def test_slow_station_at_zero_beat_keeps_its_long_dahs():
+    """KD0V on 14060.000 at about 10 WPM, where the radio was tuned: a 0 is five dahs,
+    two seconds of nearly continuous key-down. A DC tracker (a running mean of the IQ)
+    took the station's own carrier for the DC offset and broke its dahs ("K D TTMT
+    V"). With no tracker it decodes; the radio's real offset is far below it."""
     fs = 48000
-    st = [synth.Station(call="W5EWF", offset_hz=15.0, wpm=22, snr_db=18, text="CQ CQ DE W5EWF W5EWF K",
-                        jitter=0.0, gap_s=1.0, start_s=0.5)]
-    iq = synth.render(st, fs, 40, seed=22)
-    iq = iq + np.complex64(3.0 * np.sqrt(np.mean(np.abs(iq) ** 2)))     # DC 10 dB over the band's total power
+    st = [synth.Station(call="KD0V", offset_hz=0.4, wpm=10, snr_db=26, text="CQ CQ DE KD0V KD0V K",
+                        jitter=0.0, gap_s=1.5, start_s=0.5)]
+    iq = synth.render(st, fs, 75, seed=23)
     sk = Skimmer(fs, 14.06e6, start_time=0)
     for i in range(0, len(iq), 4800):
         sk.process(iq[i:i + 4800])
     sk.flush()
-    assert [s.call for s in sk.spots] == ["W5EWF"]
+    texts = " ".join(c.text for c in sk.channels.values())
+    assert "KD0V" in texts.replace(" ", ""), texts
+    assert [s.call for s in sk.spots] == ["KD0V"]
+
+
+def test_band_centres_put_dc_where_the_skimmer_skips():
+    """Each band's centre, where the receiver's DC offset lands, is inside a digital
+    window the skimmer leaves alone, and its CW segment is inside the usable band."""
+    from cwskim.cli import BAND_CENTERS
+    cw = {"160": (1.800e6, 1.840e6), "80": (3.500e6, 3.570e6), "40": (7.000e6, 7.070e6),
+          "30": (10.100e6, 10.130e6), "20": (14.000e6, 14.070e6), "17": (18.068e6, 18.095e6),
+          "15": (21.000e6, 21.070e6), "12": (24.890e6, 24.915e6), "10": (28.000e6, 28.070e6)}
+    for band, centre in BAND_CENTERS.items():
+        sk = Skimmer(192000, centre, start_time=0)
+        assert not sk.allowed[sk.stft.n // 2], band
+        lo, hi = (sk.stft.offset_to_bin(f - centre) for f in cw[band])
+        assert sk.usable.start <= lo and hi < sk.usable.stop, band
+        assert sk.allowed[lo:hi].mean() > 0.9, band        # all but WSPR/JS8 slivers inside it
 
 
 def test_two_single_cqs_minutes_apart_are_spotted():

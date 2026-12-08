@@ -26,9 +26,13 @@ from .skimmer import Skimmer
 from .spotter import Spot
 from .web import channel_rows
 
-# Receiver centre per band: the CW segment sits inside +-80 kHz at 192 ksps.
-BAND_CENTERS = {"160": 1.830e6, "80": 3.540e6, "40": 7.040e6, "30": 10.120e6, "20": 14.060e6,
-                "17": 18.090e6, "15": 21.060e6, "12": 24.910e6, "10": 28.060e6}
+# Receiver centre per band: the band's FT8 dial frequency. The CW segment then sits
+# inside the usable +-88 kHz at 192 ksps, and the centre, where the receiver's DC
+# offset lands, is in a window the skimmer skips anyway, where nobody sends CW.
+# The old centres (14.060, 21.060, 28.060...) were the QRP calling frequencies:
+# QRP stations sat at zero beat, on top of the DC offset.
+BAND_CENTERS = {"160": 1.840e6, "80": 3.573e6, "40": 7.074e6, "30": 10.136e6, "20": 14.074e6,
+                "17": 18.100e6, "15": 21.074e6, "12": 24.915e6, "10": 28.074e6}
 
 
 def _printer(call: str, server=None, web=None):
