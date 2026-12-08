@@ -65,6 +65,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/cwskim synth band.wav  # write a synthetic band as an IQ WAV (and its answers as JSON)
 .venv/bin/cwskim file band.wav --center 14.025e6 --call N0CALL --text
 .venv/bin/cwskim hl2 --ip 169.254.19.221 --bands 40,30,20 --call N0CALL --telnet 7300 --record rec
+.venv/bin/cwskim bench --bands 3  # will this computer keep up? CPU per band on a busy synthetic band
 .venv/bin/pytest
 ```
 
@@ -154,6 +155,8 @@ takes about half a core and one at 192 ksps about a whole core.
 | `plot.py` | Waterfall picture of a run |
 | `web.py` | Live browser view: waterfall, calls, decoded text, spots |
 | `parallel.py` | One worker process per band for `hl2` |
-| `cli.py` | `cwskim demo / sweep / synth / file / hl2` |
+| `offline.py` | Whole-over decoding, a yardstick for the live decoder |
+| `bench.py` | CPU per band on this computer, by stage |
+| `cli.py` | `cwskim demo / sweep / synth / file / offline / hl2 / bench` |
 
 MIT licensed. Written by Steve KK7KNB with Claude Code.

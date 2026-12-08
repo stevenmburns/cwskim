@@ -5,6 +5,7 @@
   cwskim synth band.wav                write a synthetic band as an IQ WAV (+ truth JSON)
   cwskim file band.wav --center 14.025e6
   cwskim hl2 --bands 40,20,15          live from a Hermes-Lite 2, one receiver per band
+  cwskim bench --bands 2               will this computer keep up? CPU per band, on a busy synthetic band
 
   --plot out.png (demo, file)          waterfall picture with the spotted calls and decoded text
   --web 8080 (demo, file, hl2)         live view in a browser at http://this-computer:8080/
@@ -242,6 +243,11 @@ def cmd_offline(a: argparse.Namespace) -> None:
             print(f"  {t:6.1f}s {w:3.0f} WPM  {x}")
 
 
+def cmd_bench(a: argparse.Namespace) -> None:
+    from . import bench
+    bench.run(fs=a.rate, seconds=a.seconds, stations=a.stations, bands=a.bands, block_s=a.block, seed=a.seed)
+
+
 def cmd_hl2(a: argparse.Namespace) -> None:
     bands = [b.strip() for b in a.bands.split(",")]
     bad = [b for b in bands if b not in BAND_CENTERS]
@@ -269,8 +275,9 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         print(f"live view: http://localhost:{a.web}/  (or this computer's address)", flush=True)
     # One worker process per band: the bands share nothing, and one process would use one core.
     par = ParallelSkimmer(configs, on_spot=_printer(a.call, server, view),
-                          on_row=view.row if view else None, on_channels=view.channels if view else None)
-    src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna)
+                          on_row=view.row if view else None, on_channels=view.channels if view else None,
+                          block_s=a.block)
+    src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna, block_s=a.block)
     recorders = []
     if a.record:
         os.makedirs(a.record, exist_ok=True)
@@ -397,8 +404,20 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
     p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")
     p.add_argument("--web", type=int, default=0, help="live view in a browser on this port")
+    p.add_argument("--block", type=float, default=0.1,
+                   help="seconds of IQ handled at a time; longer blocks cost less CPU on a slow computer, "
+                        "and spots come a little later")
     spot_args(p)
     p.set_defaults(fn=cmd_hl2)
+
+    p = sub.add_parser("bench", help="how much CPU skimming takes here: skim a busy synthetic band, timed")
+    p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
+    p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--stations", type=int, default=25)
+    p.add_argument("--bands", type=int, default=1, help="also run this many copies in parallel workers, as hl2 does")
+    p.add_argument("--block", type=float, default=0.1, help="seconds of IQ handled at a time (hl2 --block)")
+    p.add_argument("--seed", type=int, default=3)
+    p.set_defaults(fn=cmd_bench)
 
     a = ap.parse_args(argv)
     a.fn(a)
