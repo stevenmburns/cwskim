@@ -86,7 +86,10 @@ def _otsu_dit(marks: list[float], dit: float, fr: float) -> float:
         return dit
     n1, n2 = split, len(d) - split
     est = (short * n1 + long_ / 3 * n2) / (n1 + n2)
-    return float(np.clip(est, fr * 1.2 / 55, fr * 1.2 / 8))
+    lo, hi = fr * 1.2 / 55, fr * 1.2 / 8
+    if not lo < est < hi:              # noise and fading fragments, not a speed
+        return dit
+    return float(est)
 
 
 def _word_dits(gaps: list[float]) -> float:
@@ -110,12 +113,23 @@ def _word_dits(gaps: list[float]) -> float:
     return 5.0
 
 
-def _key(amp: np.ndarray, noise: float, dit: float, level: float) -> np.ndarray:
+def _level(amp: np.ndarray, fr: float, window_s: float = 6.0) -> np.ndarray:
+    """95th percentile over a centred window, frame by frame (from one value a
+    second): the key-down level, local in time like the online decoder's, so a
+    station keyed for part of a recording isn't measured against all of it."""
+    step = max(1, int(fr))
+    half = int(window_s * fr / 2)
+    centres = np.arange(0, len(amp), step)
+    vals = [np.percentile(amp[max(0, c - half): c + half + 1], 95) for c in centres]
+    return np.interp(np.arange(len(amp)), centres, vals).astype(np.float32)
+
+
+def _key(amp: np.ndarray, noise: float, dit: float, level) -> np.ndarray:
     span = max(1, int(round(SMOOTH_DITS * dit)))
     sm = _centred_mean(amp, span)
     w = max(2, int(round(LOCAL_DITS * dit)))
     local = _centred_max(sm, w + span)
-    local = np.maximum(local, max(FLOOR * level, min(0.45 * level, FLOOR_NOISE * noise), 3.2 * noise))
+    local = np.maximum(local, np.maximum(FLOOR * level, np.maximum(np.minimum(0.45 * level, FLOOR_NOISE * noise), 3.2 * noise)))
     hi, lo = thresholds(local, noise)
     return _hysteresis(sm, hi, lo)
 
@@ -124,10 +138,8 @@ def overs(amp: np.ndarray, noise: float, fr: float) -> list[tuple[int, int]]:
     """(start, end) frames of stretches of keying separated by QUIET_S of silence."""
     if not len(amp):
         return []
-    level = float(np.percentile(amp, 95))
-    if level <= MIN_SNR * noise:
-        return []
-    state = _key(amp, noise, fr * 1.2 / 22, level)
+    level = _level(amp, fr)
+    state = _key(amp, noise, fr * 1.2 / 22, level) & (level > MIN_SNR * noise)
     on = np.flatnonzero(state)
     if not len(on):
         return []
