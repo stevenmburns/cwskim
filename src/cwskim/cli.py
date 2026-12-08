@@ -250,6 +250,11 @@ def cmd_offline(a: argparse.Namespace) -> None:
             print(f"  {t:6.1f}s {w:3.0f} WPM  {x}")
 
 
+def _heard_json(h, reason: str, detail: str) -> dict:
+    return {"call": h.call, "khz": round(h.khz, 2), "reports": len(h.times), "skimmers": len(h.skimmers),
+            "best_db": h.best_db, "reason": reason, "detail": detail}
+
+
 def cmd_score(a: argparse.Namespace) -> None:
     from . import score
     totals: dict = {}
@@ -277,9 +282,9 @@ def cmd_score(a: argparse.Namespace) -> None:
                         "spots": [{"call": sp.call, "khz": round(sp.freq_hz / 1e3, 2), "snr_db": round(sp.snr_db),
                                    "wpm": round(sp.wpm), "time": sp.time, "verdict": v, "detail": d}
                                   for sp, v, d in s.spots],
-                        "misses": [{"call": h.call, "khz": round(h.khz, 2), "reports": len(h.times),
-                                    "skimmers": len(h.skimmers), "best_db": h.best_db, "reason": r, "detail": d}
-                                   for h, r, d in s.misses]})
+                        "misses": [_heard_json(h, r, d) for h, r, d in s.misses],
+                        "one_skimmer": [_heard_json(h, r, d) for h, r, d in s.single],
+                        "busts": [{"call": b.call, "khz": round(b.khz, 2), "of": g.call} for b, g in s.busts]})
     if len(a.wav) > 1:
         print("== all: " + score.summary_line(totals))
     if a.json:

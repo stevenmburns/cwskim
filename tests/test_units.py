@@ -549,3 +549,75 @@ def test_render_blocks_keys_like_render():
     env = np.abs(np.concatenate(blocks))
     assert len(env) == len(ref)
     assert np.abs(env / env.max() - ref / ref.max()).max() < 0.02
+
+
+# --- cwskim score ------------------------------------------------------------------
+
+def _rbn(*reports):
+    """Rows of an RBN file: (call, kHz, skimmer, seconds after 20:47:39)."""
+    import calendar
+    import time
+    t0 = calendar.timegm(time.strptime("20261207204739", "%Y%m%d%H%M%S"))
+    return [dict(callsign=sk, freq=str(khz), dx=call, mode="CQ", db="20", tx_mode="CW",
+                 date=time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t0 + s))) for call, khz, sk, s in reports]
+
+
+def _scored(rows, spots, texts=(), seconds=300):
+    from cwskim import score
+    from cwskim.skimmer import Skimmer
+    sk = Skimmer(192000, 14.06e6, start_time=0)
+    import calendar
+    import time
+    sk.start_time = calendar.timegm(time.strptime("20261207204739", "%Y%m%d%H%M%S"))
+    sk.frames = int(seconds * sk.stft.frame_rate)
+    sk.spots = [Spot(time=sk.start_time + 10, freq_hz=khz * 1e3, call=c, snr_db=20, wpm=20, kind="CQ")
+                for c, khz in spots]
+    tr = score.Transcript(sk)
+    tr.pieces = [(sk.start_time + 10, khz * 1e3, text, junk) for khz, text, junk in texts]
+    return score.score(sk, tr, rows)
+
+
+def test_score_a_call_on_two_frequencies_is_two_stations():
+    """N2RRA moved from 14030 to 14037: our 14037 spot is confirmed, and the 14030
+    station is a miss of its own, not a median at 14033.5."""
+    s = _scored(_rbn(("N2RRA", 14030.0, "A", 20), ("N2RRA", 14030.1, "B", 30),
+                     ("N2RRA", 14037.0, "A", 200), ("N2RRA", 14037.0, "C", 210)),
+                spots=[("N2RRA", 14037.0)])
+    assert [v for _, v, _ in s.spots] == ["confirmed"]
+    assert [(h.call, round(h.khz)) for h, _, _ in s.misses] == [("N2RRA", 14030)]
+
+
+def test_score_busts_and_miscopy_tie_break():
+    """KI5O (1 skimmer) beside KI5OEZ (3) is RBN's bust; our KI5OE is a miscopy of KI5OEZ."""
+    s = _scored(_rbn(("KI5OEZ", 14036.0, "A", 20), ("KI5OEZ", 14036.0, "B", 30), ("KI5OEZ", 14036.0, "C", 40),
+                     ("KI5O", 14036.0, "D", 50)),
+                spots=[("KI5OE", 14036.0)])
+    assert s.spots[0][1:] == ("miscopy?", "RBN has KI5OEZ here")
+    assert [(b.call, g.call) for b, g in s.busts] == [("KI5O", "KI5OEZ")]
+
+
+def test_score_copied_split_call_but_not_the_start_of_a_longer_one():
+    from cwskim.score import copied
+    assert copied("K0HHB", "CQ DE K 0 H H B K", set())
+    assert not copied("K9UC", "CQ DE K 9 UC X K 9 U N X", {"K9UCX"})
+    assert copied("K9UC", "CQ DE K 9 UC K", {"K9UCX"})
+    assert not copied("KI5O", "CQ KI5OEZ", {"KI5OEZ"})
+
+
+def test_score_junk_text_and_closest_word():
+    s = _scored(_rbn(("K1EC", 14050.0, "A", 20), ("K1EC", 14050.0, "B", 30),
+                     ("K5UR", 14048.0, "A", 20), ("K5UR", 14048.0, "B", 30)),
+                spots=[], texts=[(14050.0, "DE T 1EC K1EC TE", True), (14048.0, "CQ 5R K5FR", False)])
+    reasons = {h.call: (r, d) for h, r, d in s.misses}
+    assert reasons["K1EC"][0] == "copied, junk"
+    assert reasons["K5UR"] == ("garbled", "closest 'K5FR'")       # not '5R': two off a 4-letter call
+    s = _scored(_rbn(("K5WE", 14033.0, "A", 20), ("K5WE", 14033.0, "B", 30)), spots=[],
+                texts=[(14033.0, "TU K5 TTT", False)])
+    assert s.misses[0][2].startswith("no close word")
+
+
+def test_score_spot_confirmed_just_after_the_recording():
+    """NI4E copied in the last seconds, on RBN 4 s after the end: confirmed, not a miss."""
+    s = _scored(_rbn(("NI4E", 14033.3, "A", 304), ("NI4E", 14033.3, "B", 310)), spots=[("NI4E", 14033.3)])
+    assert s.spots[0][1] == "confirmed" and "just outside" in s.spots[0][2]
+    assert not s.misses and not s.stations
