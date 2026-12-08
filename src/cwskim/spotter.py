@@ -44,6 +44,19 @@ def calling(word: str) -> bool:
     return word.startswith(CQ_WORDS) or word in ("QRZ", "QST")
 
 
+AFTER_CQ = ("POTA", "SOTA", "WWFF", "DE", "DX", "TEST")
+
+
+def calling_at(words: list[str], i: int) -> bool:
+    """calling(words[i]), or a CQ misread as one or two other characters then Q, when
+    the word after it is what follows a CQ: "6Q POTA", "NQ POTA", "TRQ POTA" (TR is C
+    split in two)."""
+    w = words[i]
+    if calling(w):
+        return True
+    return 2 <= len(w) <= 3 and w.endswith("Q") and i + 1 < len(words) and words[i + 1] in AFTER_CQ
+
+
 def related(a: str, b: str) -> bool:
     """Copies of the same call: one inside the other (N7M, N7MEB), or at most two
     characters changed, added or dropped (NF7EE, NF7N)."""
@@ -60,19 +73,40 @@ def edits(a: str, b: str) -> int:
     return row[-1]
 
 
+TAILS = ("5NN", "599", "TU", "KN", "K")
+
+
+def split_calls(word: str) -> list[str] | None:
+    """A call, perhaps sent twice, perhaps followed by K, KN, TU or reports, all run
+    together: "KA0SIXKA0SIXK" is KA0SIX KA0SIX K, "KW5CW5NN" is KW5CW 5NN. None if the
+    word doesn't come apart that way."""
+    if is_call(word):
+        return [word]
+    half = len(word) // 2
+    if len(word) % 2 == 0 and word[:half] == word[half:] and is_call(word[:half]):
+        return [word[:half]] * 2
+    for tail in TAILS:
+        if word.endswith(tail) and len(word) > len(tail):
+            head = split_calls(word[:-len(tail)])
+            if head:
+                return head + [tail]
+    return None
+
+
 def unglue(word: str) -> list[str]:
-    """Split a call off CQ or DE run into it without a gap: "CQCQKG2KJ" is CQ KG2KJ,
-    "CQDEWA8VTD" is CQ DE WA8VTD, "DEJR2IUB" is DE JR2IUB."""
+    """Split calls off CQ or DE run into them without a gap: "CQCQKG2KJ" is CQ KG2KJ,
+    "CQDEWA8VTD" is CQ DE WA8VTD, "DEJR2IUB" is DE JR2IUB, "CQDEKA0SIXKA0SIXK" is
+    CQ DE KA0SIX KA0SIX K, "DEKI5OEZ5NN5NN" is DE KI5OEZ 5NN 5NN."""
     if word.startswith("CQ") and not is_call(word):
         rest = word
         while rest.startswith("CQ"):
             rest = rest[2:]
-        if rest.startswith("DE") and is_call(rest[2:]):
-            return ["CQ", "DE", rest[2:]]
-        if is_call(rest):
-            return ["CQ", rest]
-    if word.startswith("DE") and not is_call(word) and is_call(word[2:]):
-        return ["DE", word[2:]]
+        if rest.startswith("DE") and (parts := split_calls(rest[2:])):
+            return ["CQ", "DE"] + parts
+        if parts := split_calls(rest):
+            return ["CQ"] + parts
+    if word.startswith("DE") and not is_call(word) and (parts := split_calls(word[2:])):
+        return ["DE"] + parts
     return [word]
 
 
@@ -85,8 +119,11 @@ def is_fragment(word: str) -> bool:
 def is_joined_call(word: str) -> bool:
     """A call rebuilt from fragments. Stricter than is_call: at most three letters
     after the last digit, so a trailing fragment isn't swallowed ("N 8 H N N" is
-    N8HN, then N)."""
-    return is_call(word) and "/" not in word and len(word) - len(word.rstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) <= 3
+    N8HN, then N), and at most two letters before the first digit, so a leading one
+    isn't ("SE N 0ZB" is not SEN0ZB)."""
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    return (is_call(word) and "/" not in word and len(word) - len(word.rstrip(letters)) <= 3
+            and len(word) - len(word.lstrip(letters)) <= 2)
 
 
 def is_call(word: str) -> bool:
@@ -174,8 +211,8 @@ class CallTracker:
         else:
             self._end_run(now)
         prev = self.words[-1] if self.words else ""
-        if word in ("5NN", "599") and is_call(prev):
-            self.worked.add(prev)            # "JA1SKE 5NN": the runner sending JA1SKE his report
+        if word in ("5NN", "599") and is_call(prev) and not (len(self.words) >= 2 and self.words[-2] == "DE"):
+            self.worked.add(prev)            # "JA1SKE 5NN": the runner sending JA1SKE a report ("DE KI5OEZ 5NN" is KI5OEZ sending one)
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):
@@ -198,13 +235,13 @@ class CallTracker:
         n = len(words)
         start = None
         for i in range(n - 1, max(-1, n - 5), -1):
-            if calling(words[i]):
+            if calling_at(words, i):
                 start = i
                 break
         if start is None:
             for i in range(n - 1, max(-1, n - 4), -1):
                 if words[i] == "DE":
-                    if any(calling(x) for x in words[max(0, i - 4):i]):
+                    if any(calling_at(words, j) for j in range(max(0, i - 4), i)):
                         start = i
                     break
                 if words[i] in ("K", "KN", "BK"):
@@ -228,25 +265,49 @@ class CallTracker:
             self.pending.setdefault(call, now)
 
     def _end_run(self, now: float) -> None:
-        """Rebuild split calls from the run of fragments just ended: from each
-        point, the longest join of two or more fragments that makes a call, but one
-        that is copied again later in the run first ("N 8 H N N 8 H N" is N8HN twice,
-        not N8HNN)."""
+        """Rebuild split calls from the run of fragments just ended. From each point,
+        of the joins of two or more fragments that make a call, take:
+        - one copied again later in the run ("N 8 H N N 8 H N" is N8HN twice, not N8HNN);
+        - else one already copied on this channel ("B N 0ZB N" after N0ZB is N0ZB);
+        - else the longest, but not one ending in a lone letter that repeats its first
+          (in "N 0ZB N 0ZB" the second N starts the next copy).
+        A point where no join is known, when one starting a fragment or two later is,
+        is a stray piece in front: skip it ("SE N 0ZB"). So is a lone E or T, the commonest
+        noise, in front of a join ("I E N 9 Q F" is N9QF)."""
         run, self.run = self.run, []
-        i = 0
-        while i < len(run):
-            best = again = 0
+
+        def joins(i: int) -> list[tuple[int, str]]:
+            out = []
             for j in range(i + 2, min(len(run), i + 6) + 1):
                 joined = "".join(r[0] for r in run[i:j])
                 if len(joined) <= 7 and is_joined_call(joined):
-                    best = j
-                    if joined in "".join(r[0] for r in run[j:]):
-                        again = j
-            best = again or best
+                    out.append((j, joined))
+            return out
+
+        def known(i: int) -> list[tuple[int, str]]:
+            return [(j, c) for j, c in joins(i) if self.seen.get(c)]
+
+        i = 0
+        while i < len(run):
+            cands = joins(i)
+            again = [(j, c) for j, c in cands if c in "".join(r[0] for r in run[j:])]
+            seen = known(i)
+            noise = run[i][0] in ("E", "T") and joins(i + 1)
+            if noise or (not again and not seen and any(known(k) for k in range(i + 1, min(len(run), i + 3)))):
+                i += 1
+                continue
+            if again:
+                best = again[-1]
+            elif seen:
+                best = max(seen, key=lambda jc: (len(self.seen[jc[1]]), len(jc[1])))
+            else:
+                plain = [(j, c) for j, c in cands
+                         if not (len(run[j - 1][0]) == 1 and run[j - 1][0] == c[0] and any(jj == j - 1 for jj, _ in cands))]
+                best = plain[-1] if plain else None
             if best:
-                call = "".join(r[0] for r in run[i:best])
+                j, call = best
                 self._saw(call, self._context(call, run[i][1]), now, run[i][2])
-                i = best
+                i = j
             else:
                 i += 1
 
