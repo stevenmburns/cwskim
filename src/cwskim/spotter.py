@@ -38,6 +38,44 @@ def similar(a: str, b: str) -> bool:
 FRAGMENT_STOP = NOT_CALLS | {"DX", "K", "KN", "BK", "SK", "AR", "UR", "ES", "FB", "EE", "73", "599", "QRL", "QSL"}
 
 
+def calling(word: str) -> bool:
+    """A word that puts the next call in calling position: CQ (CQCQ, CQDX, CQP of
+    "CQP OTA"...), TEST, QRZ, QST."""
+    return word.startswith(CQ_WORDS) or word in ("QRZ", "QST")
+
+
+def related(a: str, b: str) -> bool:
+    """Copies of the same call: one inside the other (N7M, N7MEB), or at most two
+    characters changed, added or dropped (NF7EE, NF7N)."""
+    return a in b or b in a or edits(a, b) <= 2
+
+
+def edits(a: str, b: str) -> int:
+    """Levenshtein distance."""
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (x != y))
+    return row[-1]
+
+
+def unglue(word: str) -> list[str]:
+    """Split a call off CQ or DE run into it without a gap: "CQCQKG2KJ" is CQ KG2KJ,
+    "CQDEWA8VTD" is CQ DE WA8VTD, "DEJR2IUB" is DE JR2IUB."""
+    if word.startswith("CQ") and not is_call(word):
+        rest = word
+        while rest.startswith("CQ"):
+            rest = rest[2:]
+        if rest.startswith("DE") and is_call(rest[2:]):
+            return ["CQ", "DE", rest[2:]]
+        if is_call(rest):
+            return ["CQ", rest]
+    if word.startswith("DE") and not is_call(word) and is_call(word[2:]):
+        return ["DE", word[2:]]
+    return [word]
+
+
 def is_fragment(word: str) -> bool:
     """A short piece that may be part of a split call: "K", "T8", "M", "JM7", "VE6C" (of
     "VE6C TJ"), "6RUN" (of "N 6RUN")."""
@@ -99,34 +137,40 @@ class CallTracker:
         self.cq_context: set[str] = set()
         self.reported: set[str] = set()
         self.worked: set[str] = set()                # calls given a report (5NN): being worked, not calling
-        self.run: list[tuple[str, bool]] = []        # fragments of a split call, with their context
+        self.run: list[tuple] = []                   # fragments of a split call: (word, words before it, tag)
+        self.tag = None
+        self.tags: dict = {}                         # call -> tag when it was last copied
 
-    def add_text(self, text: str, now: float) -> list[tuple[str, str]]:
-        """Add decoded text; return (call, kind) for calls that just qualified."""
+    def add_text(self, text: str, now: float, tag=None) -> list[tuple[str, str]]:
+        """Add decoded text; return (call, kind) for calls that just qualified.
+        `tag` (the skimmer passes SNR and speed) is kept with each call as it is copied:
+        see `tags`."""
+        self.tag = tag
         found: list[tuple[str, str]] = []
         for ch in text:
             if ch != " ":
                 self.partial += ch
                 continue
             word, self.partial = self.partial, ""
-            if word:
-                found.extend(self._word(word, now))
+            for w in unglue(word):
+                found.extend(self._word(w, now))
         return found
 
     def _word(self, word: str, now: float) -> list[tuple[str, str]]:
-        if word == "E" and self.words and self.words[-1] == "D":     # "D E": a slow DE
+        prev = self.words[-1] if self.words else ""
+        if (prev, word) in (("D", "E"), ("C", "Q")):               # "D E", "C Q": slow DE and CQ
             self.words.pop()
-            if self.run and self.run[-1][0] == "D":
+            if self.run and self.run[-1][0] == prev:
                 self.run.pop()
-            word = "DE"
+            word = prev + word
         # Operators often leave a gap inside a call ("DE K T8 M", "K E2 B V B"), so the
         # decoder splits it. Collect runs of short fragments; when a run ends, rebuild
         # the calls in it. A lone K ends an over, so it starts a new run.
         if word == "K":
             self._end_run(now)
-            self.run = [(word, self._context())]
+            self.run = [(word, list(self.words), self.tag)]
         elif is_fragment(word):
-            self.run.append((word, self._context()))
+            self.run.append((word, list(self.words), self.tag))
         else:
             self._end_run(now)
         prev = self.words[-1] if self.words else ""
@@ -135,34 +179,48 @@ class CallTracker:
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
         if is_call(word):
-            self._saw(word, self._context(), now)
+            self._saw(word, self._context(word, list(self.words)), now, self.tag)
         self.words.append(word)
         if is_call(prev):
             self._qualify(prev, now)
         return self.due(now)
 
-    def _context(self) -> bool:
-        """Is a call arriving now in calling position? After CQ, TEST or QRZ, a call
-        within a few words is the caller. After DE, a call within the next three words
-        is the sender, if CQ, TEST or QRZ came shortly before the DE and the over
-        didn't end first: "CQ CN PO DE N7A N7MEB" (a miscopy right after DE doesn't
-        hide the call after it). DE alone isn't enough: in a QSO ("KT5E DE VK2BJ",
-        "K*YZ DE W5ZR") the sender is a station being worked, not one calling."""
-        words = list(self.words)
-        if any(w.startswith(CQ_WORDS) or w == "QRZ" for w in words[-4:]):
-            return True
-        for i in range(len(words) - 1, max(-1, len(words) - 4), -1):
-            w = words[i]
-            if w == "DE":
-                return any(x.startswith(CQ_WORDS) or x == "QRZ" for x in words[max(0, i - 4):i])
-            if w in ("K", "KN", "BK") or w.startswith(CQ_WORDS):
-                return False
-        return False
+    def _context(self, call: str, words: list[str]) -> bool:
+        """Was `call`, arriving after `words`, sent in calling position?
 
-    def _saw(self, call: str, context: bool, now: float) -> None:
+        After CQ, TEST, QRZ or QST, a call within a few words is the caller. After DE,
+        a call within the next three words is the sender, if CQ, TEST, QRZ or QST came
+        shortly before the DE and the over didn't end first: "CQ CN PO DE N7A N7MEB"
+        (a miscopy right after DE doesn't hide the call after it). DE alone isn't
+        enough: in a QSO ("KT5E DE VK2BJ", "K*YZ DE W5ZR") the sender is a station
+        being worked. And only the first station there counts: in "CQ POTA DE N7MEB
+        KU2O" or "CQ KI5O E Z VA3TEW" the second call is someone answering."""
+        n = len(words)
+        start = None
+        for i in range(n - 1, max(-1, n - 5), -1):
+            if calling(words[i]):
+                start = i
+                break
+        if start is None:
+            for i in range(n - 1, max(-1, n - 4), -1):
+                if words[i] == "DE":
+                    if any(calling(x) for x in words[max(0, i - 4):i]):
+                        start = i
+                    break
+                if words[i] in ("K", "KN", "BK"):
+                    break
+        if start is None:
+            return False
+        # a different full call in between means this one is answering (a 3-character
+        # "call" there is more likely a miscopy: "DE N7A N7MEB")
+        return not any(len(w) >= 4 and is_call(w) and not related(w, call) for w in words[start + 1:])
+
+    def _saw(self, call: str, context: bool, now: float, tag=None) -> None:
         self.seen[call] = [t for t in self.seen[call] if now - t < self.window_s] + [now]
         if context:
             self.cq_context.add(call)
+        if tag is not None:
+            self.tags[call] = tag
         self._qualify(call, now)
 
     def _qualify(self, call: str, now: float) -> None:
@@ -179,14 +237,15 @@ class CallTracker:
         while i < len(run):
             best = again = 0
             for j in range(i + 2, min(len(run), i + 6) + 1):
-                joined = "".join(w for w, _ in run[i:j])
+                joined = "".join(r[0] for r in run[i:j])
                 if len(joined) <= 7 and is_joined_call(joined):
                     best = j
-                    if joined in "".join(w for w, _ in run[j:]):
+                    if joined in "".join(r[0] for r in run[j:]):
                         again = j
             best = again or best
             if best:
-                self._saw("".join(w for w, _ in run[i:best]), run[i][1], now)
+                call = "".join(r[0] for r in run[i:best])
+                self._saw(call, self._context(call, run[i][1]), now, run[i][2])
                 i = best
             else:
                 i += 1
