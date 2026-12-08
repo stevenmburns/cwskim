@@ -145,8 +145,8 @@ def test_spot_snr_is_the_callers_not_a_weaker_station_answering():
     caller = synth.Station(call="K1ABC", offset_hz=1000.0, wpm=25, snr_db=25, text="CQ CQ DE K1ABC K1ABC K",
                            jitter=0.0, gap_s=60.0, start_s=0.5)
     answer = synth.Station(call="W2XYZ", offset_hz=1000.0, wpm=25, snr_db=8, text="K1ABC DE W2XYZ W2XYZ 5NN TU 5NN TU",
-                           jitter=0.0, gap_s=60.0, start_s=7.5)
-    iq = synth.render([caller, answer], fs, 30, seed=13)
+                           jitter=0.0, gap_s=60.0, start_s=12.0)
+    iq = synth.render([caller, answer], fs, 35, seed=13)
     sk = Skimmer(fs, 7.0e6, start_time=0)
     for i in range(0, len(iq), 4800):
         sk.process(iq[i:i + 4800])
