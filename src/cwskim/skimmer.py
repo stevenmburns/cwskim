@@ -38,6 +38,7 @@ class Channel:
 
 SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: tiny symbols, or none at all
 MAX_PLAUSIBLE_WPM = 48
+DC_TAU_S = 2.0
 
 
 def looks_like_junk(text: str, wpm: float) -> bool:
@@ -96,6 +97,7 @@ class Skimmer:
         self.frames = 0
         self._since_detect = 0
         self.noise_power = 1.0
+        self.dc = None                      # the radio's DC offset, tracked over DC_TAU_S
         # Keep away from the band edges, where the receiver's own filter rolls off.
         guard = int(0.04 * self.stft.n)
         self.usable = slice(guard, self.stft.n - guard)
@@ -118,6 +120,15 @@ class Skimmer:
         return self.frames / self.stft.frame_rate
 
     def process(self, iq: np.ndarray) -> None:
+        # The receiver's DC offset is a steady carrier at the centre frequency, strong
+        # enough to bury a station sending a few hertz off it. Take out the slowly varying
+        # mean: a keyed station more than a hertz or so away averages to nothing.
+        m = complex(np.mean(iq)) if len(iq) else 0j
+        if self.dc is None:
+            self.dc = m
+        else:
+            self.dc += (1 - np.exp(-len(iq) / self.stft.fs / DC_TAU_S)) * (m - self.dc)
+        iq = iq - np.complex64(self.dc)
         p = self.stft.process(iq)
         if not len(p):
             return
@@ -166,17 +177,32 @@ class Skimmer:
             near = [b for b in self.channels if abs(k - b) <= 3]
             # A channel that opened off-centre (on the skirt of a signal, or on noise next to
             # it) would otherwise hold the slot for good: move it to a peak 6 dB stronger.
+            # But a channel already copying calls may be a runner whose callers, a little
+            # off frequency and louder, take turns with it: within two bins it hears them
+            # anyway, so it stays. Further off it moves, and keeps its call history, so the
+            # runner's CQs still add up when it comes back.
+            carry = None
             if near and all(b != k and p90[k] > 4 * p90[b] for b in near):
+                live = [b for b in near if self._copying(self.channels[b])]
+                if live and all(abs(k - b) <= 2 for b in live):
+                    continue
+                if live:
+                    carry = max((self.channels[b] for b in live), key=lambda c: len(c.tracker.seen))
                 for b in near:
-                    self._close(b)
+                    self._close(b, keep=self.channels[b] is carry)
                 near = []
             if not near:
-                self._open(k, p90)
+                self._open(k, p90, carry)
         for b, ch in list(self.channels.items()):
             if ch.decoder.idle_seconds() > self.idle_close_s and self.now - ch.opened > self.idle_close_s:
                 self._close(b)
 
-    def _open(self, k: int, p90: np.ndarray) -> None:
+    @staticmethod
+    def _copying(ch: Channel) -> bool:
+        """Decoding real CW: not junk, and some call copied."""
+        return not ch.junk and bool(ch.tracker.seen)
+
+    def _open(self, k: int, p90: np.ndarray, carry: Channel | None = None) -> None:
         # refine the frequency: parabola through the log powers around the peak
         y0, y1, y2 = np.log(p90[k - 1: k + 2] + 1e-20)
         den = y0 - 2 * y1 + y2
@@ -184,12 +210,20 @@ class Skimmer:
         ch = Channel(bin=k, offset_hz=self.stft.bin_offset_hz(k + float(np.clip(frac, -0.5, 0.5))),
                      decoder=CwDecoder(self.stft.frame_rate), tracker=CallTracker(all_calls=self.all_calls), opened=self.now)
         self.channels[k] = ch
+        if carry is not None:
+            # moved from a nearby bin: the old channel already decoded the recent history
+            # into this call history, so warm up the decoder only
+            ch.tracker, ch.text, ch.call = carry.tracker, carry.text, carry.call
+            text = ch.decoder.feed(np.sqrt(self.history[:, k]), np.sqrt(self.noise_power))
+            ch.text = (ch.text + text)[-400:]
+            return
         # warm start: decode the history we already have, so the first characters aren't lost
         self._feed(ch, np.sqrt(self.history[:, k]), np.sqrt(self.noise_power))
 
-    def _close(self, b: int) -> None:
+    def _close(self, b: int, keep: bool = False) -> None:
+        """keep: the call history moves to a new channel, so don't flush it here."""
         ch = self.channels.pop(b)
-        if not ch.junk:
+        if not ch.junk and not keep:
             self._spot(ch, ch.tracker.flush(self.now))       # don't lose calls still on hold
         if self.on_text and ch.decoder.symbol:
             self.on_text(ch, "\n")

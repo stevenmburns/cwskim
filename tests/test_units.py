@@ -7,7 +7,7 @@ from cwskim import morse, sources, synth
 from cwskim.channelizer import Stft
 from cwskim.decoder import CwDecoder
 from cwskim.evaluate import best_window_cer, edit_distance
-from cwskim.spotter import CallTracker, Spot, SpotFilter, is_call
+from cwskim.spotter import CallTracker, Spot, SpotFilter, is_call, is_joined_call
 
 # --- morse ---------------------------------------------------------------------
 
@@ -372,3 +372,37 @@ def test_flutter_on_a_strong_signal_loses_no_elements():
     # 50 dB, element levels jumping up to 14 dB apart
     out = decode(shaped_envelope(W1AW_TEXT + " " + W1AW_TEXT, 18, flutter_db=7.0, seed=3))
     assert W1AW_TEXT in " ".join(out.split())
+
+
+# --- RBN comparison (replays of 7 Dec): stations RBN heard that we copied but didn't spot ---
+
+def test_misread_cq_before_pota_or_de_still_calls():
+    # 14068.9 N9QF: CQ copied as NQ and TRQ
+    assert spots_from("NQ POTA I E N 9 Q F NQ POTA I E N 9 Q F ") == {"N9QF"}
+    assert spots_from("EE TRQ POTA DE N 9 Q F EE TRQ POTA DE N 9 Q F ") == {"N9QF"}
+    # 14065.0 KB5YZY: CQ copied as 6Q
+    assert spots_from("6Q POTA DE KB5YZY K 6Q POTA DE KB5YZY K ") == {"KB5YZY"}
+    # but a two-letter word ending in Q is not a CQ on its own
+    assert spots_from("NQ W1ABC NQ W1ABC ") == set()
+
+
+def test_call_glued_to_its_repeat_and_k():
+    # 21042.9 KA0SIX, sent with no word gaps at all
+    assert spots_from("CQCQCQCQDEKA0SIXKA0SIXK CQCQCQCQDEKA0SIXKA0SIXK ") == {"KA0SIX"}
+
+
+def test_report_glued_to_the_call_after_de_is_the_sender_sending_it():
+    tr = CallTracker()
+    tr.add_text("CQ POTA DE KI5OEZ K SEKI5OEZ TU DEKI5OEZ5NN5NN ", 0)
+    assert "KI5OEZ" not in tr.worked      # KI5OEZ sending 5NN, not receiving it
+    assert spots_from("CQ POTA DE KI5OEZ K DEKI5OEZ5NN5NN ") == {"KI5OEZ"}
+
+
+def test_fragment_join_does_not_take_neighbouring_letters():
+    # 14052.0 N0ZB: joined into N0ZBN, SEN0ZBT and BN0ZBN
+    assert spots_from("CQ CQ DE N 0ZB N *TZ DE N 0ZB N NOT B K FQ CQ CQ SE N 0ZB T 0ZB B N 0ZB N ") == {"N0ZB"}
+
+
+def test_joined_call_has_at_most_two_letters_before_its_digit():
+    assert is_joined_call("N9QF") and is_joined_call("VE6CTJ") and is_joined_call("5H1LM")
+    assert not is_joined_call("IEN9QF") and not is_joined_call("SEN0ZB")

@@ -153,3 +153,41 @@ def test_spot_snr_is_the_callers_not_a_weaker_station_answering():
     sk.flush()
     spots = {s.call: s for s in sk.spots}
     assert "K1ABC" in spots and spots["K1ABC"].snr_db > 18
+
+
+def _segments(parts, fs, seed):
+    """Render (stations, seconds) pieces one after another: overs that take turns."""
+    return np.concatenate([synth.render(st, fs, secs, seed=seed + i) for i, (st, secs) in enumerate(parts)])
+
+
+def test_runner_and_caller_taking_turns_close_together_keep_one_call_history():
+    """14036.0 KI5OEZ and 14064.9 KB5YZY: a runner and its stronger callers alternate
+    59 Hz apart. Each over moved the channel to the louder one and started its call
+    history afresh, so the runner's CQs (one copy per over) never added up."""
+    fs = 48000
+    sk = Skimmer(fs, 14.06e6, start_time=0)
+    runner = [synth.Station(call="KB5YZY", offset_hz=1000.0, wpm=22, snr_db=14, text="CQ POTA DE KB5YZY K",
+                            jitter=0.0, gap_s=60.0, start_s=0.3)]
+    def caller(call):
+        return [synth.Station(call=call, offset_hz=1059.0, wpm=24, snr_db=24,
+                              text=f"KB5YZY DE {call} {call} 5NN", jitter=0.0, gap_s=60.0, start_s=0.3)]
+    iq = _segments([(runner, 11), (caller("W2XYZ"), 13), (runner, 11), (caller("K3ABC"), 13), (runner, 11)], fs, 21)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    assert "KB5YZY" in {s.call for s in sk.spots}
+
+
+def test_spur_at_the_centre_frequency_does_not_hide_a_station_on_it():
+    """14060.000, the band centre: the radio's DC offset is a steady carrier there, and
+    W5EWF and KD0V, sending a few hertz away, were lost under it."""
+    fs = 48000
+    st = [synth.Station(call="W5EWF", offset_hz=15.0, wpm=22, snr_db=18, text="CQ CQ DE W5EWF W5EWF K",
+                        jitter=0.0, gap_s=1.0, start_s=0.5)]
+    iq = synth.render(st, fs, 40, seed=22)
+    iq = iq + np.complex64(3.0 * np.sqrt(np.mean(np.abs(iq) ** 2)))     # DC 10 dB over the band's total power
+    sk = Skimmer(fs, 14.06e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    assert [s.call for s in sk.spots] == ["W5EWF"]
