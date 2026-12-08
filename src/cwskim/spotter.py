@@ -35,6 +35,13 @@ def similar(a: str, b: str) -> bool:
     return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
 
 
+def truncation(a: str, b: str) -> bool:
+    """Is a a cut-short copy of b: shorter, and all of a but its last character starts
+    b, prefix digit included? KI5O of KI5OEZ, PY1I of PY1LOG, K1M of K1RM."""
+    head = a[:-1]
+    return len(a) < len(b) and any(c.isdigit() for c in head) and b.startswith(head)
+
+
 FRAGMENT_STOP = NOT_CALLS | {"DX", "K", "KN", "BK", "SK", "AR", "UR", "ES", "FB", "EE", "73", "599", "QRL", "QSL"}
 
 
@@ -385,7 +392,11 @@ class SpotFilter:
         if any(abs(f - spot.freq_hz) < self.near_hz for _, f in recent):
             self.last[spot.call] = recent
             return False
-        for other, seen in self.last.items():       # a misread of a station already spotted here
+        for other, seen in self.last.items():       # a cut-short copy of a station already spotted here
+            if truncation(spot.call, other) and any(
+                    spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
+                return False
+            # a misread (one character off), unless it is the fuller copy
             if other != spot.call and similar(other, spot.call) and len(spot.call) != len(other) + 1 and any(
                     spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
                 return False

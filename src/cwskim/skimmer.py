@@ -19,7 +19,7 @@ import numpy as np
 from .bandplan import digital_windows
 from .channelizer import Stft
 from .decoder import CwDecoder
-from .spotter import CallTracker, Spot, SpotFilter, is_call
+from .spotter import CallTracker, Spot, SpotFilter, is_call, truncation
 
 
 @dataclasses.dataclass
@@ -258,10 +258,16 @@ class Skimmer:
         copies, ch.tracker.cq_copies = ch.tracker.cq_copies, []
         f = self.center_hz + ch.offset_hz
         for call, t in copies:
-            past = [(t0, f0) for t0, f0 in self.cq_seen.get(call, []) if t - t0 < CQ_MEMORY_S]
-            if call not in ch.tracker.worked and any(t - t0 > 5 and abs(f - f0) < CQ_MEMORY_HZ for t0, f0 in past):
-                self._spot(ch, [(call, "CQ")])
-            self.cq_seen[call] = past + [(t, f)]
+            tag = ch.tracker.tags.get(call)
+            past = [c for c in self.cq_seen.get(call, []) if t - c[0] < CQ_MEMORY_S]
+            match = [c for c in past if t - c[0] > 5 and abs(f - c[1]) < CQ_MEMORY_HZ]
+            # not a cut-short copy of a longer call heard calling there (KI5O of KI5OEZ, PY1I of PY1LOG)
+            longer = any(truncation(call, other) and any(t - t0 < CQ_MEMORY_S and abs(f - f0) < CQ_MEMORY_HZ for t0, f0, _ in seen)
+                         for other, seen in self.cq_seen.items())
+            if match and call not in ch.tracker.worked and not longer:
+                tags = [c[2] for c in match + [(t, f, tag)] if c[2] is not None]
+                self._spot(ch, [(call, "CQ")], tag=max(tags) if tags else None)   # the stronger copy's SNR
+            self.cq_seen[call] = past + [(t, f, tag)]
 
     def flush(self) -> None:
         """End of the stream: report the calls still on hold."""
@@ -270,11 +276,11 @@ class Skimmer:
                 self._spot(ch, ch.tracker.flush(self.now))
                 self._remember(ch)
 
-    def _spot(self, ch: Channel, calls: list[tuple[str, str]]) -> None:
+    def _spot(self, ch: Channel, calls: list[tuple[str, str]], tag=None) -> None:
         for call, kind in calls:
             # SNR and speed as of when this call was last copied: a held spot goes out
             # later, perhaps after the station stopped or while another one is sending
-            snr, wpm = ch.tracker.tags.get(call, (ch.snr_db, ch.wpm or ch.decoder.wpm))
+            snr, wpm = tag or ch.tracker.tags.get(call, (ch.snr_db, ch.wpm or ch.decoder.wpm))
             spot = Spot(time=self.start_time + self.now, freq_hz=self.center_hz + ch.offset_hz,
                         call=call, kind=kind, wpm=wpm, snr_db=snr + 10 * np.log10(self.stft.enbw_hz / 500.0))
             ch.call = call
