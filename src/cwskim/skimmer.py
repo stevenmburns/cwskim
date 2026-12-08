@@ -40,7 +40,7 @@ SHORT_SYMBOLS = set("EISTH5*")    # what noise and FSK/PSK signals decode as: ti
 MAX_PLAUSIBLE_WPM = 48
 CQ_MEMORY_S = 600.0     # two single CQ copies of a call this far apart, near one frequency, spot it
 CQ_MEMORY_HZ = 300.0
-DC_TAU_S = 2.0
+DC_TAU_S = 30.0
 
 
 def looks_like_junk(text: str, wpm: float) -> bool:
@@ -129,7 +129,10 @@ class Skimmer:
     def process(self, iq: np.ndarray) -> None:
         # The receiver's DC offset is a steady carrier at the centre frequency, strong
         # enough to bury a station sending a few hertz off it. Take out the slowly varying
-        # mean: a keyed station more than a hertz or so away averages to nothing.
+        # mean: a keyed station more than a hertz or so away averages to nothing. Over
+        # DC_TAU_S, long next to any key-down: at 2 s the tracker took KD0V's own carrier
+        # (10 WPM, a fraction of a hertz off, a 0 is two seconds of dahs) for DC and
+        # subtracted it. The offset itself is steady.
         m = complex(np.mean(iq)) if len(iq) else 0j
         if self.dc is None:
             self.dc = m

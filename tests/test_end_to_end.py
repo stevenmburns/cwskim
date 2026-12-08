@@ -193,6 +193,25 @@ def test_spur_at_the_centre_frequency_does_not_hide_a_station_on_it():
     assert [s.call for s in sk.spots] == ["W5EWF"]
 
 
+def test_slow_station_on_the_centre_frequency_keeps_its_long_dahs():
+    """KD0V on 14060.0 at about 10 WPM: a 0 is five dahs, over two seconds of nearly
+    continuous key-down. A DC tracker following the band's mean over two seconds
+    took the station's own carrier for DC and subtracted it, so the later dahs sagged
+    and split ("K D TTMT V")."""
+    fs = 48000
+    st = [synth.Station(call="KD0V", offset_hz=0.4, wpm=10, snr_db=26, text="CQ CQ DE KD0V KD0V K",
+                        jitter=0.0, gap_s=1.5, start_s=0.5)]
+    iq = synth.render(st, fs, 75, seed=23)
+    iq = iq + np.complex64(3.0 * np.sqrt(np.mean(np.abs(iq) ** 2)))     # and the radio's DC offset
+    sk = Skimmer(fs, 14.06e6, start_time=0)
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    texts = " ".join(c.text for c in sk.channels.values())
+    assert "KD0V" in texts.replace(" ", ""), texts
+    assert [s.call for s in sk.spots] == ["KD0V"]
+
+
 def test_two_single_cqs_minutes_apart_are_spotted():
     """14064.9 KB5YZY: two clean CQs five minutes apart, each in a channel that closed
     in between, so neither channel ever had two copies."""
