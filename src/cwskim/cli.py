@@ -7,6 +7,8 @@
   cwskim hl2 --bands 40,20,15          live from a Hermes-Lite 2, one receiver per band
   cwskim score rec/*.wav --rbn 20261207.zip   score recordings against the Reverse Beacon Network
   cwskim bench --bands 2               will this computer keep up? CPU per band, on a busy synthetic band
+  cwskim replay rec/*.flac             act as an HL2 that plays recordings, for `hl2 --ip` on another computer
+  cwskim flac rec/*.wav                convert recordings to FLAC (lossless, checked); file, score and replay read either
 
   --plot out.png (demo, file)          waterfall picture with the spotted calls and decoded text
   --web 8080 (demo, file, hl2)         live view in a browser at http://this-computer:8080/
@@ -147,13 +149,11 @@ def _recording_start(path: str) -> float:
     (..._20261207_213940Z.wav), else the file's modification time (when it ended)
     less its length."""
     import calendar
-    import wave
     m = re.search(r"(\d{8})_(\d{6})Z", os.path.basename(path))
     if m:
         return float(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
-    with wave.open(path, "rb") as w:
-        length = w.getnframes() / w.getframerate()
-    return os.path.getmtime(path) - length
+    fs, frames = sources.iq_info(path)
+    return os.path.getmtime(path) - frames / fs
 
 
 def _center_of(wav: str, center: float | None) -> float:
@@ -382,6 +382,52 @@ def _say_excluded(a: argparse.Namespace, center: float, fs: float) -> None:
         print("not skimming " + ", ".join(f"{n} {lo / 1e3:.1f}-{hi / 1e3:.1f}" for n, lo, hi in w) + " kHz")
 
 
+def cmd_replay(a: argparse.Namespace) -> None:
+    from .fakeradio import FakeHL2, Feed
+    feeds = []
+    for path in a.recordings:
+        center = _center_of(path, None)
+        fs, _ = sources.iq_info(path)
+        feeds.append(Feed(os.path.basename(path), center, fs,
+                          lambda path=path: sources.read_iq_wav(path, swap_iq=a.swap_iq)[1], loop=a.loop))
+        print(f"{os.path.basename(path)}: {center / 1e3:.1f} kHz, {fs / 1e3:g} ksps")
+    radio = FakeHL2(feeds, bind=a.bind, port=a.port, receivers=a.receivers,
+                    log=lambda msg: print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True))
+    rates = sorted({int(f.fs) for f in feeds})
+    bands = ",".join(b for b, c in BAND_CENTERS.items() if any(abs(f.center_hz - c) <= 1 for f in feeds))
+    print(f"a stand-in Hermes-Lite 2 on {a.bind}:{a.port}, {radio.receivers} receivers. On the other computer:\n"
+          f"  cwskim hl2 --ip <this computer> --rate {rates[0]}" + (f" --bands {bands}" if bands else ""), flush=True)
+    try:
+        radio.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_flac(a: argparse.Namespace) -> None:
+    before = after = 0
+    for wav in a.wavs:
+        if not wav.lower().endswith(".wav"):
+            sys.exit(f"{wav} is not a .wav")
+        flac = wav[:-4] + ".flac"
+        if os.path.exists(flac) and not a.force:
+            print(f"{flac} is there already; skipped (--force writes it again)")
+            continue
+        t0 = time.monotonic()
+        try:
+            samples = sources.wav_to_flac(wav, flac)
+        except ValueError as e:
+            if os.path.exists(flac):
+                os.remove(flac)
+            sys.exit(f"stopped: {e}")
+        w, f = os.path.getsize(wav), os.path.getsize(flac)
+        before, after = before + w, after + f
+        print(f"{flac}: {f / 2**20:.0f} MB, {100 * f / w:.0f}% of the WAV, {samples} samples checked "
+              f"({time.monotonic() - t0:.0f} s)", flush=True)
+    if before:
+        print(f"{before / 2**30:.2f} GB of WAV in {after / 2**30:.2f} GB of FLAC. The WAVs are left in place: "
+              f"every FLAC matched its WAV, so they can be deleted.")
+
+
 def _server(a: argparse.Namespace):
     if not getattr(a, "telnet", 0):
         return None
@@ -474,6 +520,20 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--all-calls", action="store_true", help="spot every repeated call, not only CQs")
     p.add_argument("--keep-digital", action="store_true", help="also skim the FT8/FT4/WSPR/JS8 windows")
     p.set_defaults(fn=cmd_score)
+
+    p = sub.add_parser("replay", help="act as a Hermes-Lite 2 that plays recordings, for hl2 on another computer")
+    p.add_argument("recordings", nargs="+", help="recordings from `cwskim hl2 --record` (WAV or FLAC), one per band")
+    p.add_argument("--bind", default="0.0.0.0", help="address to answer on (default: every interface)")
+    p.add_argument("--port", type=int, default=1024)
+    p.add_argument("--receivers", type=int, default=None, help="receivers the gateware claims (default: one per recording)")
+    p.add_argument("--loop", action="store_true", help="start each recording again when it ends")
+    p.add_argument("--swap-iq", action="store_true", help="the recordings have I and Q swapped")
+    p.set_defaults(fn=cmd_replay)
+
+    p = sub.add_parser("flac", help="convert recordings to FLAC, losing nothing, and check them")
+    p.add_argument("wavs", nargs="+")
+    p.add_argument("--force", action="store_true", help="write a FLAC that is there already again")
+    p.set_defaults(fn=cmd_flac)
 
     p = sub.add_parser("bench", help="how much CPU skimming takes here: skim a busy synthetic band, timed")
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))

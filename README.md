@@ -67,6 +67,8 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/cwskim hl2 --ip 169.254.19.221 --bands 40,30,20 --call N0CALL --telnet 7300 --record rec
 .venv/bin/cwskim score rec/*.wav --rbn 20261207.zip   # against the Reverse Beacon Network's spots
 .venv/bin/cwskim bench --bands 3  # will this computer keep up? CPU per band on a busy synthetic band
+.venv/bin/cwskim flac rec/*.wav   # recordings to FLAC, losing nothing (needs pip install -e '.[flac]')
+.venv/bin/cwskim replay rec/*.flac   # act as an HL2 that plays them, for hl2 --ip on another computer
 .venv/bin/pytest
 ```
 
@@ -97,8 +99,24 @@ truth.
 MOX, so it cannot transmit. Give the radio's address with `--ip` if it is on
 a link-local (169.254.x.x) network. `--record DIR` also saves each band's IQ
 to a WAV, which `cwskim file` can replay later; the centre frequency is read
-from the file name. The live path is tested against a fake radio on
-localhost (`tests/fake_hl2.py`). **It hasn't been tried on a real radio yet.**
+from the file name. The live path is tested against a stand-in radio on
+localhost (`fakeradio.py`). **It hasn't been tried on a real radio yet.**
+
+## Recordings: FLAC, and playing them back as a radio
+
+`--record` writes 32-bit WAV, but the HL2's samples are 24-bit, so a quarter of
+every file holds nothing. `cwskim flac rec/*.wav` writes each as a 24-bit FLAC
+next to it, rounds back to exactly the values the radio sent, then reads the
+FLAC back and checks every sample against the WAV. It leaves the WAVs for you to
+delete. `file`, `score`, `offline` and `replay` read either.
+
+`cwskim replay rec/*.flac` makes this computer act as an HL2 that plays the
+recordings in real time. On another computer, `cwskim hl2 --ip <this computer>`
+then runs exactly as it would on the air: discovery, the registers, the stream.
+Each receiver gets the recording whose centre matches the frequency it was
+tuned to (the name gives it), and one with no recording gets silence. It is for
+trying a slow computer, such as a single-board one, on a real band without the
+radio: streamed back, the samples arrive bit for bit as recorded.
 
 ## How well it works
 
@@ -151,11 +169,12 @@ takes about half a core and one at 192 ksps about a whole core.
 | `skimmer.py` | Ties it together: detection, channels, decoding, spotting |
 | `bandplan.py` | Digital-mode windows (FT8, FT4, WSPR, JS8) that aren't skimmed |
 | `evaluate.py` | Scores a run against a synthetic band's answers |
-| `sources.py` | IQ WAV reader, Hermes-Lite 2 Protocol 1 receiver |
+| `sources.py` | IQ WAV and FLAC reader, lossless WAV-to-FLAC, Hermes-Lite 2 Protocol 1 receiver |
 | `telnet.py` | Minimal DX-cluster style spot server |
 | `plot.py` | Waterfall picture of a run |
 | `web.py` | Live browser view: waterfall, calls, decoded text, spots |
 | `parallel.py` | One worker process per band for `hl2` |
+| `fakeradio.py` | A stand-in HL2 that plays recordings (`replay`), and the tests' radio |
 | `offline.py` | Whole-over decoding, a yardstick for the live decoder |
 | `score.py` | A recording's spots and misses against the Reverse Beacon Network |
 | `bench.py` | CPU per band on this computer, by stage |
