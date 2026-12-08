@@ -609,6 +609,8 @@ def test_score_copied_split_call_but_not_the_start_of_a_longer_one():
     assert not copied("K9UC", "CQ DE K 9U C U K", {"K9UCX"})      # a lone U after it: unresolved
     assert copied("K1ABC", "CQ DE K1ABC K", set())
     assert not copied("W5EW", "CQ W5EWF K", set())                # glued to F: another call
+    assert copied("N2TNN", "DEN2TTN N2TNN F T TEN", {"K9UCX"})     # a lone F is noise
+    assert copied("N2TNN", "E T D N2 TNN T *E M", set())
 
 
 def test_score_junk_text_and_closest_word():

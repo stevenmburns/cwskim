@@ -174,16 +174,21 @@ def copied(call: str, text: str, longer: set[str]) -> bool:
     decoder splits calls at long gaps: "K 0 H H B"); or inside a word, glued to
     DE, =, K, TU, 5NN or a / ahead of or after it ("=N5NLPDEWA5ZEG", "DEN5NLP",
     "VP2V/EE"). Not as the start of a longer call that RBN has or we spotted
-    (K9UC in "K 9 UC X"), and not when a lone character follows that isn't K
-    ("K 9U C U K" is K9UCX with the X garbled)."""
+    (K9UC in "K 9 UC X"), and not when a lone character after it makes it nearly
+    one ("K 9U C U K" is K9UCX with the X garbled)."""
     words = text.split()
-    longer = {c for c in longer if len(c) > len(call) and c.startswith(call)}
+    others = {c for c in longer if len(c) > len(call)}
+    longer = {c for c in others if c.startswith(call)}
 
     def resolved(after: list[str]) -> bool:
         ahead = call + "".join(after[:3])
         if any(ahead.startswith(c) for c in longer):
             return False
-        return not (after and len(after[0]) == 1 and after[0].isalnum() and after[0] != "K")
+        # A lone character after it that makes it nearly a longer known call: K9UC U is
+        # K9UCX garbled. A lone E, T or F after N2TNN is just noise.
+        if after and len(after[0]) == 1 and after[0].isalnum() and after[0] != "K":
+            return not any(edit_distance(call + after[0], c) <= 1 for c in others)
+        return True
 
     for i, w in enumerate(words):
         # glued inside one word
