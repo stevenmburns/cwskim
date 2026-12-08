@@ -1,0 +1,106 @@
+"""Recordings as FLAC, and played back through the stand-in radio (real time: a few seconds)."""
+import socket
+import wave
+
+import numpy as np
+import pytest
+
+from cwskim import sources, synth
+from cwskim.cli import BAND_CENTERS
+from cwskim.fakeradio import FakeHL2, Feed, pack_packets
+
+LSB = 1 / 2 ** 23                       # one step of the radio's 24-bit samples
+
+
+def port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def band(seconds: float, fs: int, seed: int, call: str) -> np.ndarray:
+    st = [synth.Station(call=call, offset_hz=-3000.0, wpm=25, snr_db=20, text=f"CQ {call}", start_s=0.1)]
+    return 0.01 * synth.render(st, fs, seconds, seed=seed)
+
+
+def record(path, iq: np.ndarray, fs: int) -> None:
+    """As `cwskim hl2 --record` writes it: what the radio sent (24-bit), as 32-bit WAV."""
+    on_grid = (np.round(iq.real / LSB) + 1j * np.round(iq.imag / LSB)) * LSB
+    rec = sources.IqRecorder(str(path), fs)
+    rec.write(on_grid.astype(np.complex64))
+    rec.close()
+
+
+def test_packets_round_trip():
+    rng = np.random.default_rng(1)
+    for nrx in (1, 2, 3):
+        per_packet = 2 * (504 // (6 * nrx + 2))
+        shape = (5 * per_packet, nrx)
+        iq = (np.clip(0.5 * rng.standard_normal(shape), -0.99, 0.99)
+              + 1j * np.clip(0.5 * rng.standard_normal(shape), -0.99, 0.99)).astype(np.complex64)
+        pkts = pack_packets(iq, seq0=7)
+        assert [int.from_bytes(p[4:8], "big") for p in pkts] == [7, 8, 9, 10, 11]
+        back = np.concatenate([sources.parse_packet(p, nrx) for p in pkts])
+        err = back - iq
+        assert max(np.abs(err.real).max(), np.abs(err.imag).max()) <= LSB / 2 * 1.0001   # rounding to 24 bits
+
+
+def test_flac_is_lossless(tmp_path):
+    pytest.importorskip("soundfile")
+    fs = 48000
+    iq = band(1.5, fs, seed=4, call="K1ABC")
+    wav, flac = tmp_path / "rec.wav", tmp_path / "rec.flac"
+    record(wav, iq, fs)
+    assert sources.wav_to_flac(str(wav), str(flac)) == len(iq)
+    assert flac.stat().st_size < 0.8 * wav.stat().st_size
+    # the FLAC holds the radio's 24-bit values exactly
+    with wave.open(str(wav), "rb") as w:
+        x = np.frombuffer(w.readframes(w.getnframes()), "<i4").astype(np.int64)
+    radio = np.round(x / 256)
+    import soundfile
+    y, fs2 = soundfile.read(str(flac), dtype="int32")
+    assert fs2 == fs and np.array_equal(y.reshape(-1).astype(np.int64) >> 8, radio)
+    # and reads as the WAV does
+    _, wb = sources.read_iq_wav(str(wav))
+    _, fb = sources.read_iq_wav(str(flac))
+    a, b = np.concatenate(list(wb)), np.concatenate(list(fb))
+    assert len(a) == len(b) and np.abs(a - b).max() < 1e-6
+
+
+@pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
+def test_replay_through_the_stand_in_radio(tmp_path):
+    """Two recordings, the host tunes only one of them: it gets that one, unchanged."""
+    pytest.importorskip("soundfile")
+    fs, seconds = 48000, 2.0
+    paths = {}
+    for b, seed, call in (("40", 1, "K1ABC"), ("20", 2, "DL2XYZ")):
+        path = tmp_path / f"hl2_{b}m_{int(BAND_CENTERS[b])}Hz_48k_20261208_120000Z.wav"
+        record(path, band(seconds, fs, seed, call), fs)
+        flac = str(path)[:-4] + ".flac"
+        sources.wav_to_flac(str(path), flac)
+        paths[b] = flac
+    feeds = [Feed(b, BAND_CENTERS[b], fs, lambda p=p: sources.read_iq_wav(p)[1]) for b, p in paths.items()]
+    log = []
+    with FakeHL2(feeds, log=log.append) as radio:
+        src = sources.HL2Source("127.0.0.1", [BAND_CENTERS["20"]], rate=fs, block_s=0.1)
+        src.start()
+        got, have = [], 0
+        for blocks in src:
+            got.append(blocks[0])
+            have += len(blocks[0])
+            if have >= int(1.5 * fs):
+                break
+        src.stop()
+        assert not radio.mox_seen
+    assert any(m.startswith("receiver 1 at 14074.0 kHz") and m.endswith(": 20") for m in log), log
+    assert src.dropped == 0
+    rx = np.concatenate(got)[:int(1.5 * fs)]
+    want = np.concatenate(list(sources.read_iq_wav(paths["20"])[1]))[:len(rx)]
+    other = np.concatenate(list(sources.read_iq_wav(paths["40"])[1]))[:len(rx)]
+    assert np.array_equal(rx, want)                         # the recording, bit for bit
+    assert np.abs(rx - other).max() > 100 * LSB

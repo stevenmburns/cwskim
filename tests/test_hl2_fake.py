@@ -6,8 +6,8 @@ import pytest
 
 from cwskim import sources, synth
 from cwskim.cli import BAND_CENTERS
+from cwskim.fakeradio import FakeHL2, Feed
 from cwskim.skimmer import Skimmer
-from fake_hl2 import FakeHL2
 
 
 def port_free(port: int) -> bool:
@@ -29,7 +29,8 @@ def test_live_path_against_fake_radio(tmp_path):
     st20 = [synth.Station(call="DL2XYZ", offset_hz=-6000.0, wpm=24, snr_db=20, text="CQ CQ DE DL2XYZ DL2XYZ K",
                           jitter=0.0, gap_s=0.5, start_s=0.3)]
     bands = [0.01 * synth.render(st40, fs, seconds, seed=1), 0.01 * synth.render(st20, fs, seconds, seed=2)]
-    with FakeHL2(bands, fs) as radio:
+    feeds = [Feed.from_array(f"{b} m", BAND_CENTERS[b], fs, x) for b, x in zip(("40", "20"), bands)]
+    with FakeHL2(feeds) as radio:
         found = sources.discover(ip="127.0.0.1")
         assert found and found[0]["gateware"] == "75.50" and found[0]["receivers"] == 2
         freqs = [BAND_CENTERS["40"], BAND_CENTERS["20"]]

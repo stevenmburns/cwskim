@@ -20,7 +20,9 @@ import numpy as np
 # --- WAV ---------------------------------------------------------------------
 
 def read_iq_wav(path: str, block_s: float = 0.1, swap_iq: bool = False) -> tuple[float, Iterator[np.ndarray]]:
-    """Open a two-channel IQ WAV (16, 24 or 32-bit PCM). Returns (sample rate, block iterator)."""
+    """Open a two-channel IQ WAV (16, 24 or 32-bit PCM) or FLAC. Returns (sample rate, block iterator)."""
+    if path.lower().endswith(".flac"):
+        return _read_iq_flac(path, block_s, swap_iq)
     w = wave.open(path, "rb")
     if w.getnchannels() != 2:
         raise ValueError(f"{path}: need 2 channels (I and Q), found {w.getnchannels()}")
@@ -38,6 +40,85 @@ def read_iq_wav(path: str, block_s: float = 0.1, swap_iq: bool = False) -> tuple
         w.close()
 
     return float(fs), blocks()
+
+
+def _soundfile():
+    try:
+        import soundfile
+    except ImportError:
+        raise SystemExit("FLAC needs soundfile: pip install -e '.[flac]'") from None
+    return soundfile
+
+
+def _read_iq_flac(path: str, block_s: float, swap_iq: bool) -> tuple[float, Iterator[np.ndarray]]:
+    f = _soundfile().SoundFile(path)
+    if f.channels != 2:
+        raise ValueError(f"{path}: need 2 channels (I and Q), found {f.channels}")
+    fs = f.samplerate
+
+    def blocks() -> Iterator[np.ndarray]:
+        n = max(1, int(block_s * fs))
+        with f:
+            for x in f.blocks(n, dtype="float32"):
+                i, q = (x[:, 1], x[:, 0]) if swap_iq else (x[:, 0], x[:, 1])
+                yield (i + 1j * q).astype(np.complex64)
+
+    return float(fs), blocks()
+
+
+def iq_info(path: str) -> tuple[float, int]:
+    """(sample rate, samples) of a WAV or FLAC recording."""
+    if path.lower().endswith(".flac"):
+        i = _soundfile().info(path)
+        return float(i.samplerate), i.frames
+    with wave.open(path, "rb") as w:
+        return float(w.getframerate()), w.getnframes()
+
+
+def wav_to_flac(wav: str, flac: str, block: int = 1 << 18) -> int:
+    """Write a WAV recording as a FLAC, losing nothing the radio sent, and check it.
+
+    The HL2's samples are 24-bit, and `hl2 --record` writes them as 32-bit WAV,
+    scaled by 2**31 - 1, so each holds a 24-bit value times very nearly 256. Rounding
+    to 24 bits gets the radio's values back exactly; FLAC stores at most 24 bits.
+    16 and 24-bit WAVs are copied unchanged. Reads the FLAC back and compares it with
+    the WAV, sample for sample; raises ValueError if they differ. Returns the samples.
+    """
+    sf = _soundfile()
+    with wave.open(wav, "rb") as w:
+        width, fs, channels = w.getsampwidth(), w.getframerate(), w.getnchannels()
+    if channels != 2:
+        raise ValueError(f"{wav}: need 2 channels (I and Q), found {channels}")
+    if width not in (2, 3, 4):
+        raise ValueError(f"{wav}: unsupported sample width {width} bytes")
+    subtype = "PCM_16" if width == 2 else "PCM_24"
+
+    def wav_values() -> Iterator[np.ndarray]:
+        """The WAV's samples as the integers the FLAC holds, at the top of an int32."""
+        with wave.open(wav, "rb") as w:
+            while raw := w.readframes(block):
+                if width == 4:
+                    x = np.frombuffer(raw, "<i4").astype(np.int64)
+                    v = np.clip(np.round(x / 256), -(1 << 23), (1 << 23) - 1).astype(np.int32) << 8
+                elif width == 3:
+                    v = np.round(_pcm_to_float(raw, 3).astype(np.float64) * 2 ** 23).astype(np.int32) << 8
+                else:
+                    v = np.frombuffer(raw, "<i2").astype(np.int32) << 16
+                yield v.reshape(-1, 2)
+
+    with sf.SoundFile(flac, "w", samplerate=fs, channels=2, format="FLAC", subtype=subtype) as out:
+        for v in wav_values():
+            out.write(v)
+    total = 0
+    with sf.SoundFile(flac) as back:
+        for v in wav_values():
+            got = back.read(len(v), dtype="int32")
+            if not np.array_equal(got, v):
+                raise ValueError(f"{flac} does not match {wav} from sample {total}")
+            total += len(v)
+        if back.read(1, dtype="int32").size:
+            raise ValueError(f"{flac} is longer than {wav}")
+    return total
 
 
 def _pcm_to_float(raw: bytes, width: int) -> np.ndarray:
