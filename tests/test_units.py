@@ -470,3 +470,75 @@ def test_cut_short_copy_of_a_call_spotted_nearby_is_dropped():
     assert f.accept(mk("PY1LOG", 0, 21016900))
     assert not f.accept(mk("PY1I", 60, 21016900))
     assert f.accept(mk("PY1I", 60, 21030000))          # somewhere else: maybe another station
+
+
+# --- speed work: fast paths must give the same answers as the slow ones ----------
+
+def test_percentile_rows_matches_numpy():
+    from cwskim.decoder import percentile_rows
+    rng = np.random.default_rng(0)
+    for n in (1, 2, 7, 250, 500):
+        a = rng.random((30, n)).astype(np.float32)
+        for q in (10, 90, 95):
+            assert np.allclose(percentile_rows(a, q), np.percentile(a, q, axis=1), rtol=1e-6, atol=0)
+
+
+def test_otsu_matches_the_loop_it_replaced():
+    from cwskim.decoder import otsu
+    rng = np.random.default_rng(1)
+    for n in range(4, 41):
+        d = np.sort(rng.normal(size=n))
+        for first, last in ((1, 0), (2, 1)):
+            best, split = -1.0, 0
+            for i in range(first, n - last):
+                between = i * (n - i) * (d[:i].mean() - d[i:].mean()) ** 2
+                if between > best:
+                    best, split = between, i
+            got, a, b = otsu(d, first, last)
+            assert got == split
+            assert np.isclose(a, d[:split].mean()) and np.isclose(b, d[split:].mean())
+    assert otsu(np.zeros(2), 2, 1) == (0, 0.0, 0.0)
+
+
+def test_smooth_keying_is_bit_identical_to_convolve():
+    from cwskim.synth import _smooth_keying
+    rng = np.random.default_rng(2)
+    for _ in range(25):
+        n, k = int(rng.integers(50, 100000)), int(rng.integers(2, 900))
+        env = np.zeros(n)
+        for _ in range(int(rng.integers(0, 30))):
+            a = rng.integers(0, n)
+            env[a:a + rng.integers(1, 4000)] = 1
+        if rng.random() < 0.3:
+            env[:3] = env[-2:] = 1                 # edges at the very ends
+        w = np.sin(np.linspace(0, np.pi, k)) ** 2
+        v = w / w.sum()
+        assert np.array_equal(_smooth_keying(env, v), np.convolve(env, v, mode="same"))
+
+
+def test_history_ring_gives_each_bin_oldest_first():
+    from cwskim.skimmer import Skimmer
+    sk = Skimmer(48000, 7.03e6, start_time=0)
+    n_bins, h = sk.stft.n, sk.hist_frames
+    frames = np.arange(h + 37, dtype=np.float32)[:, None] * np.ones(n_bins, np.float32)
+    for i in range(0, len(frames), 23):               # blocks that straddle the wrap
+        sk._push(frames[i:i + 23])
+        end = min(i + 23, len(frames))
+        want = frames[max(0, end - h): end, 5]
+        assert np.array_equal(sk._bin_history(5), want)
+    big = np.arange(3 * h, dtype=np.float32)[:, None] * np.ones(n_bins, np.float32)
+    sk._push(big)                                     # more than the ring holds at once
+    assert np.array_equal(sk._bin_history(0), big[2 * h:, 0])
+
+
+def test_render_blocks_keys_like_render():
+    """Block by block, the envelope matches keying()'s, to the rounding of edge times."""
+    fs = 48000
+    st = synth.Station(call="K1ABC", offset_hz=0.0, wpm=30, snr_db=200, text="CQ K1ABC", jitter=0,
+                       gap_s=0.5, start_s=0.3)
+    ref = st.keying(fs, int(fs * 6), np.random.default_rng(0))
+    blocks = list(synth.render_blocks([st], fs, 6, seed=0, block_s=0.07))
+    assert all(len(b) == int(0.07 * fs) for b in blocks[:-1])
+    env = np.abs(np.concatenate(blocks))
+    assert len(env) == len(ref)
+    assert np.abs(env / env.max() - ref / ref.max()).max() < 0.02

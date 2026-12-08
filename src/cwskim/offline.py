@@ -22,7 +22,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import morse
-from .decoder import FLOOR, FLOOR_NOISE, LOCAL_DITS, RAYLEIGH_MEAN, SMOOTH_DITS, thresholds
+from .decoder import FLOOR, FLOOR_NOISE, LOCAL_DITS, RAYLEIGH_MEAN, SMOOTH_DITS, otsu, thresholds
 
 QUIET_S = 1.0          # silence that separates overs
 MIN_SNR = 2.6          # as CwDecoder: key-down amplitude over mean noise amplitude
@@ -76,12 +76,8 @@ def _otsu_dit(marks: list[float], dit: float, fr: float) -> float:
     if len(marks) < 4:
         return dit
     d = np.log(np.sort(np.asarray(marks, dtype=float)))
-    best, split = -1.0, 0
-    for i in range(1, len(d)):
-        between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
-        if between > best:
-            best, split = between, i
-    short, long_ = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+    split, a, b = otsu(d)
+    short, long_ = np.exp(a), np.exp(b)
     if not 2.0 <= long_ / short <= 4.5:
         return dit
     n1, n2 = split, len(d) - split
@@ -98,14 +94,10 @@ def _word_dits(gaps: list[float]) -> float:
     if len(g) < 8:
         return 5.0
     d = np.log(np.sort(np.asarray(g)))
-    best, split = -1.0, 0
-    for i in range(2, len(d) - 1):
-        between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
-        if between > best:
-            best, split = between, i
+    split, a, b = otsu(d, 2, 1)
     if not split:
         return 5.0
-    char, word = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+    char, word = np.exp(a), np.exp(b)
     if word / char >= 1.8:
         return float(np.clip(min(np.sqrt(char * word), 1.75 * char), 4.0, 14.0))
     if char > 5.5:
