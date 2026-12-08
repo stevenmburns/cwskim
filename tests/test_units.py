@@ -406,3 +406,27 @@ def test_fragment_join_does_not_take_neighbouring_letters():
 def test_joined_call_has_at_most_two_letters_before_its_digit():
     assert is_joined_call("N9QF") and is_joined_call("VE6CTJ") and is_joined_call("5H1LM")
     assert not is_joined_call("IEN9QF") and not is_joined_call("SEN0ZB")
+
+
+def qso_envelope(fr: float = 200.0) -> tuple[np.ndarray, str, str]:
+    """Two stations taking turns on one frequency, 15 and 32 WPM, 1.5 s apart."""
+    a, b = "W5SAR DE K1AB UR 579 579 BK", "K1AB DE W5SAR TU 599 599 BK"
+    pause = np.zeros(int(1.5 * fr))
+    rng = np.random.default_rng(3)
+    env = np.concatenate([shaped_envelope(a, 15, fr=fr), pause, shaped_envelope(b, 32, fr=fr), pause] * 2)
+    return np.abs(env + rng.normal(0, 0.7, len(env)) + 1j * rng.normal(0, 0.7, len(env))).astype(np.float32), a, b
+
+
+def test_each_over_of_a_qso_decodes_at_its_own_speed():
+    # the slow station's speed garbled the fast one's over ("*IS*ES*E 599 BK")
+    env, a, b = qso_envelope()
+    out = " ".join(decode(env).split())
+    assert out.count(a) == 2 and out.count(b) == 2, out
+
+
+def test_offline_decoder_splits_overs_and_finds_each_speed():
+    from cwskim import offline
+    env, a, b = qso_envelope()
+    overs = offline.decode(env, 1.0, 200.0)
+    assert [t for _, t, _ in overs] == [a, b, a, b]
+    assert [round(w / 5) * 5 for _, _, w in overs] == [15, 30, 15, 30]

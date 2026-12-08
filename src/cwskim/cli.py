@@ -189,6 +189,59 @@ def cmd_file(a: argparse.Namespace) -> None:
         print(f"wrote {a.plot}")
 
 
+def cmd_offline(a: argparse.Namespace) -> None:
+    """Decode chosen frequencies of a recording twice, online (CwDecoder, as live) and
+    offline (offline.py, seeing each whole over first), to see what online costs."""
+    import numpy as np
+
+    from . import offline
+    from .decoder import CwDecoder
+    from .spotter import CallTracker
+    if a.center is None:
+        m = re.search(r"_(\d{6,9})Hz_", os.path.basename(a.wav))
+        if not m:
+            sys.exit("--center is needed: the file name doesn't give the centre frequency")
+        a.center = float(m.group(1))
+    fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
+    sk = Skimmer(fs, a.center, start_time=0, exclude=[])
+    sk.detect = lambda: None                         # only the channelizer (and its DC removal) is needed
+    freqs = [float(f) * 1e3 for f in a.freq]
+    k0 = [sk.stft.offset_to_bin(f - a.center) for f in freqs]
+    cols, noise = [], []
+    lo, hi = min(k0) - 2, max(k0) + 3
+
+    def grab(p):
+        cols.append(p[:, lo:hi].copy())
+        noise.append(np.full(len(p), np.median(p[:, sk.usable].mean(axis=0))))
+    sk.on_frames = grab
+    for b in blocks:
+        sk.process(b)
+    p = np.concatenate(cols)
+    noise_rms = float(np.sqrt(np.median(np.concatenate(noise))))
+    fr = sk.stft.frame_rate
+    for f, k in zip(freqs, k0):
+        # the strongest bin within one of the frequency asked for
+        cand = [k - 1, k, k + 1]
+        best = max(cand, key=lambda b: np.percentile(p[:, b - lo], 90))
+        amp = np.sqrt(p[:, best - lo])
+        dec = CwDecoder(fr)
+        online = "".join(dec.feed(amp[i:i + 20], noise_rms) for i in range(0, len(amp), 20))
+        overs = offline.decode(amp, noise_rms, fr, wpm=a.wpm)
+        calls = {}
+        for name, pieces in (("online", [(0.0, online)]), ("offline", [(t, x) for t, x, _ in overs])):
+            tr = CallTracker()
+            got = []
+            for t, x in pieces:
+                got += tr.add_text(x + " ", t)
+            got += tr.flush(len(amp) / fr)
+            calls[name] = sorted({c for c, _ in got})
+        print(f"=== {f / 1e3:.1f} kHz (bin {best}, {sk.stft.bin_offset_hz(best) + a.center:.0f} Hz)")
+        print(f"online  spots {calls['online']}: {' '.join(online.split())}")
+        print(f"offline spots {calls['offline']}:")
+        for t, x, w in overs:
+            print(f"  {t:6.1f}s {w:3.0f} WPM  {x}")
+
+
 def cmd_hl2(a: argparse.Namespace) -> None:
     bands = [b.strip() for b in a.bands.split(",")]
     bad = [b for b in bands if b not in BAND_CENTERS]
@@ -326,6 +379,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--web", type=int, default=0, help="play in real time to a browser on this port")
     spot_args(p)
     p.set_defaults(fn=cmd_file)
+
+    p = sub.add_parser("offline", help="compare online and whole-over decoding at chosen frequencies of a recording")
+    p.add_argument("wav")
+    p.add_argument("--freq", action="append", required=True, help="kHz; repeat for several")
+    p.add_argument("--center", type=float, default=None, help="as for `file`")
+    p.add_argument("--swap-iq", action="store_true")
+    p.add_argument("--wpm", type=float, default=None, help="decode offline at this speed (an oracle), not estimated")
+    p.set_defaults(fn=cmd_offline)
 
     p = sub.add_parser("hl2", help="skim live from a Hermes-Lite 2")
     p.add_argument("--bands", default="40,20", help=f"comma-separated, from {','.join(BAND_CENTERS)}")

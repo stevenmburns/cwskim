@@ -28,6 +28,7 @@ per block plus a little Python per mark.
 from __future__ import annotations
 
 import collections
+import copy
 
 import numpy as np
 
@@ -38,6 +39,8 @@ SMOOTH_DITS = 0.75              # envelope moving average, in dits
 LOCAL_DITS = 1.5                # key-down level: the largest value over this many dits
 FLOOR = 0.15                    # ...but not below this fraction of the six-second level,
 FLOOR_NOISE = 8.0               # nor below 45% of it unless that is over this many times the noise
+OVER_S = 1.0                    # silence that ends an over: the next one may be another station
+OVER_MARKS = 8                  # marks of a new over that set its speed before it is decoded
 
 
 def thresholds(local: np.ndarray, noise: float) -> tuple[np.ndarray, np.ndarray]:
@@ -71,6 +74,10 @@ class CwDecoder:
         self.sig = 0.0
         self.noise = 0.0
         self.valid = False
+        self.n_marks = 0              # marks so far
+        self._snap = None             # (state at the start of this over, its mark count)
+        self._blocks: list = []       # input since then, to decode again at the over's own speed
+        self._held: list[str] = []    # text decoded since then, not yet released
 
     # --- reported values -------------------------------------------------
     @property
@@ -90,8 +97,53 @@ class CwDecoder:
 
     # --- main entry ------------------------------------------------------
     def feed(self, amp: np.ndarray, noise_rms: float) -> str:
-        """Feed a block of amplitudes; return any newly decoded text."""
+        """Feed a block of amplitudes; return any newly decoded text.
+
+        Each over starts at its own speed. In a QSO two stations take turns, often at
+        very different speeds, and the speed carried over from the last over garbles
+        the start of the next one (the whole of a short one: 32 WPM after 15 WPM came
+        out as "*IS*ES*E"). So after a second of silence the decoder keeps a copy of
+        its state and holds its text; once the new over has OVER_MARKS marks, if they
+        say the speed is more than 30% off, it decodes the over again from the copy at
+        that speed. Text from the start of an over comes a couple of seconds late."""
         amp = np.asarray(amp, dtype=np.float32)
+        quiet = self.state == 0 and (self.frame == 0 or self.run >= OVER_S * self.fr)
+        if quiet and (self._snap is None or (self.n_marks == self._snap[1] and len(self._blocks) * len(amp) > 2 * self.fr)):
+            self._release()
+            self._snap = (self._copy(), self.n_marks)
+        text = self._feed(amp, noise_rms)
+        if self._snap is None:
+            return text
+        self._blocks.append((amp, noise_rms))
+        self._held.append(text)
+        new = self.n_marks - self._snap[1]
+        if new < OVER_MARKS and len(self._blocks) < 200:
+            return ""
+        snap, n0 = self._snap
+        marks = list(self.marks)[-new:] if new else []
+        est = _two_group_dit(marks)
+        if est is not None and abs(est / snap.dit - 1) > 0.3:
+            blocks = self._blocks
+            snap.dit = est
+            snap.marks.clear()
+            snap.marks.extend(marks)
+            self.__dict__.update(snap.__dict__)
+            return "".join(self._feed(a, n) for a, n in blocks)
+        return self._release()
+
+    def _copy(self) -> "CwDecoder":
+        keep = self._snap, self._blocks, self._held
+        self._snap, self._blocks, self._held = None, [], []
+        c = copy.deepcopy(self)
+        self._snap, self._blocks, self._held = keep
+        return c
+
+    def _release(self) -> str:
+        text = "".join(self._held)
+        self._snap, self._blocks, self._held = None, [], []
+        return text
+
+    def _feed(self, amp: np.ndarray, noise_rms: float) -> str:
         out: list[str] = []
         self.hist = np.concatenate([self.hist, amp])[-self.hist_len:]
         self.noise = RAYLEIGH_MEAN * noise_rms
@@ -196,6 +248,7 @@ class CwDecoder:
             if length < 0.33 * self.dit:
                 return []
             self.marks.append(float(length))
+            self.n_marks += 1
             self._update_speed()
             self.symbol += "." if length < 2 * self.dit else "-"
             if len(self.symbol) > 8:          # runaway: not Morse
@@ -262,3 +315,21 @@ class CwDecoder:
             est = m if m < 2 * self.dit else m / 3
         lo, hi = self.fr * 1.2 / 55, self.fr * 1.2 / 8
         self.dit = 0.7 * self.dit + 0.3 * float(np.clip(est, lo, hi))
+
+
+def _two_group_dit(marks: list[float]) -> float | None:
+    """The dit length (frames) from marks that split cleanly into dits and dahs
+    (Otsu on log length, dahs 2 to 4.5 times dits); None if they don't."""
+    if len(marks) < 4:
+        return None
+    d = np.log(np.sort(np.asarray(marks, dtype=float)))
+    best, split = -1.0, 0
+    for i in range(1, len(d)):
+        between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
+        if between > best:
+            best, split = between, i
+    short, long_ = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+    if not 2.0 <= long_ / short <= 4.5:
+        return None
+    n1, n2 = split, len(d) - split
+    return float((short * n1 + long_ / 3 * n2) / (n1 + n2))
