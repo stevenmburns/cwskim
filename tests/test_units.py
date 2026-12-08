@@ -531,6 +531,13 @@ def test_history_ring_gives_each_bin_oldest_first():
     assert np.array_equal(sk._bin_history(0), big[2 * h:, 0])
 
 
+def test_bench_runs(capsys):
+    from cwskim import bench
+    bench.run(fs=48000, seconds=8, stations=3, bands=1, block_s=0.1, seed=1)
+    out = capsys.readouterr().out
+    assert "of one core" in out and "FFT channelizer" in out and "decoders and spotting" in out
+
+
 def test_render_blocks_keys_like_render():
     """Block by block, the envelope matches keying()'s, to the rounding of edge times."""
     fs = 48000
