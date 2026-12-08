@@ -296,7 +296,8 @@ class CallTracker:
           (in "N 0ZB N 0ZB" the second N starts the next copy).
         A point where no join is known, when one starting a fragment or two later is,
         is a stray piece in front: skip it ("SE N 0ZB"). So is a lone E or T, the commonest
-        noise, in front of a join ("I E N 9 Q F" is N9QF)."""
+        noise, in front of a join ("I E N 9 Q F" is N9QF). A K right after DE is never
+        stray: "DE K M 0V" is a miscopied K?0V, not M0V."""
         run, self.run = self.run, []
 
         def joins(i: int) -> list[tuple[int, str]]:
@@ -316,7 +317,11 @@ class CallTracker:
             again = [(j, c) for j, c in cands if c in "".join(r[0] for r in run[j:])]
             seen = known(i)
             noise = run[i][0] in ("E", "T") and joins(i + 1)
-            if noise or (not again and not seen and any(known(k) for k in range(i + 1, min(len(run), i + 3)))):
+            # A K right after DE starts the call ("DE K M 0V" is K?0V, not M0V): it can't be
+            # the K that ends an over, so it isn't a stray piece in front of a known call.
+            after_de = run[i][0] == "K" and run[i][1][-1:] == ["DE"]
+            if noise or (not again and not seen and not after_de
+                         and any(known(k) for k in range(i + 1, min(len(run), i + 3)))):
                 i += 1
                 continue
             if again:

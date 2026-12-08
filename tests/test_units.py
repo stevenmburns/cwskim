@@ -630,3 +630,13 @@ def test_score_spot_confirmed_just_after_the_recording():
     s = _scored(_rbn(("NI4E", 14033.3, "A", 304), ("NI4E", 14033.3, "B", 310)), spots=[("NI4E", 14033.3)])
     assert s.spots[0][1] == "confirmed" and "just outside" in s.spots[0][2]
     assert not s.misses and not s.stations
+
+
+def test_k_right_after_de_starts_the_call():
+    """KD0V at 10 WPM decodes as "K M 0V" as often as "K D 0V". An earlier "M 0V" mustn't
+    make the K after DE a stray piece: that gave a false M0V in calling position."""
+    t = CallTracker()
+    t.add_text("E E IT M 0V K ", 100.0)
+    t.add_text("CQ CQ DE K M 0V K D 0V K ", 400.0)
+    assert "M0V" not in [c for c, _ in t.cq_copies]
+    assert t.seen.get("M0V") == [100.0]
