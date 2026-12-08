@@ -5,6 +5,7 @@
   cwskim synth band.wav                write a synthetic band as an IQ WAV (+ truth JSON)
   cwskim file band.wav --center 14.025e6
   cwskim hl2 --bands 40,20,15          live from a Hermes-Lite 2, one receiver per band
+  cwskim score rec/*.wav --rbn 20261207.zip   score recordings against the Reverse Beacon Network
   cwskim bench --bands 2               will this computer keep up? CPU per band, on a busy synthetic band
 
   --plot out.png (demo, file)          waterfall picture with the spotted calls and decoded text
@@ -151,12 +152,18 @@ def _recording_start(path: str) -> float:
     return os.path.getmtime(path) - length
 
 
+def _center_of(wav: str, center: float | None) -> float:
+    """--center, else the centre in the name `cwskim hl2 --record` gives a recording."""
+    if center is not None:
+        return center
+    m = re.search(r"_(\d{6,9})Hz_", os.path.basename(wav))
+    if not m:
+        sys.exit(f"--center is needed: the name {os.path.basename(wav)} doesn't give the centre frequency")
+    return float(m.group(1))
+
+
 def cmd_file(a: argparse.Namespace) -> None:
-    if a.center is None:          # recordings made by `cwskim hl2 --record` carry it in the name
-        m = re.search(r"_(\d{6,9})Hz_", os.path.basename(a.wav))
-        if not m:
-            sys.exit("--center is needed: the file name doesn't give the centre frequency")
-        a.center = float(m.group(1))
+    a.center = _center_of(a.wav, a.center)
     fs, blocks = sources.read_iq_wav(a.wav, swap_iq=a.swap_iq)
     a._telnet_server = server = _server(a)
     sk = Skimmer(fs, a.center, start_time=_recording_start(a.wav), on_spot=_printer(a.call, server),
@@ -241,6 +248,44 @@ def cmd_offline(a: argparse.Namespace) -> None:
         print(f"offline spots {calls['offline']}:")
         for t, x, w in overs:
             print(f"  {t:6.1f}s {w:3.0f} WPM  {x}")
+
+
+def cmd_score(a: argparse.Namespace) -> None:
+    from . import score
+    totals: dict = {}
+    results = []
+    for wav in a.wav:
+        start = _recording_start(wav)
+        rbn = a.rbn or score.rbn_file_for(wav, start)
+        if not rbn:
+            day = time.strftime("%Y%m%d", time.gmtime(start))
+            sys.exit(f"No RBN file for {wav}: download {score.URL.format(date=day)} and give it with --rbn "
+                     f"(or put it next to the recording)")
+        fs, blocks = sources.read_iq_wav(wav, swap_iq=a.swap_iq)
+        sk = Skimmer(fs, _center_of(wav, a.center), start_time=start, all_calls=a.all_calls, exclude=_exclude(a))
+        transcript = score.Transcript(sk)
+        sk.on_text = transcript
+        t0 = time.time()
+        for b in blocks:
+            sk.process(b)
+        sk.flush()
+        s = score.score(sk, transcript, score.rbn_rows(rbn), os.path.basename(wav))
+        print(score.report(s) + f"\n({sk.now:.0f} s of IQ skimmed in {time.time() - t0:.0f} s)\n", flush=True)
+        for k, v in s.counts().items():
+            totals[k] = totals.get(k, 0) + v
+        results.append({"wav": wav, "rbn": rbn, "counts": s.counts(),
+                        "spots": [{"call": sp.call, "khz": round(sp.freq_hz / 1e3, 2), "snr_db": round(sp.snr_db),
+                                   "wpm": round(sp.wpm), "time": sp.time, "verdict": v, "detail": d}
+                                  for sp, v, d in s.spots],
+                        "misses": [{"call": h.call, "khz": round(h.khz, 2), "reports": len(h.times),
+                                    "skimmers": len(h.skimmers), "best_db": h.best_db, "reason": r, "detail": d}
+                                   for h, r, d in s.misses]})
+    if len(a.wav) > 1:
+        print("== all: " + score.summary_line(totals))
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"totals": totals, "recordings": results}, f, indent=1)
+        print(f"wrote {a.json}")
 
 
 def cmd_bench(a: argparse.Namespace) -> None:
@@ -409,6 +454,17 @@ def main(argv: list[str] | None = None) -> None:
                         "and spots come a little later")
     spot_args(p)
     p.set_defaults(fn=cmd_hl2)
+
+    p = sub.add_parser("score", help="score recordings against the Reverse Beacon Network's spots")
+    p.add_argument("wav", nargs="+", help="recordings from `cwskim hl2 --record` (or give --center)")
+    p.add_argument("--rbn", default="", help="RBN's file for the day (YYYYMMDD.zip or .csv, from "
+                   "data.reversebeacon.net/rbn_history/); by default looked for next to the recording")
+    p.add_argument("--center", type=float, default=None, help="centre frequency, Hz, if the name doesn't give it")
+    p.add_argument("--swap-iq", action="store_true", help="the recording has I and Q swapped")
+    p.add_argument("--json", default="", help="also write the results to this JSON file")
+    p.add_argument("--all-calls", action="store_true", help="spot every repeated call, not only CQs")
+    p.add_argument("--keep-digital", action="store_true", help="also skim the FT8/FT4/WSPR/JS8 windows")
+    p.set_defaults(fn=cmd_score)
 
     p = sub.add_parser("bench", help="how much CPU skimming takes here: skim a busy synthetic band, timed")
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
