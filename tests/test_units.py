@@ -441,3 +441,18 @@ def test_offline_finds_a_station_keyed_for_only_part_of_a_long_recording():
     quiet = np.abs(rng.normal(0, 0.7, 30 * len(env)) + 1j * rng.normal(0, 0.7, 30 * len(env)))
     env = np.concatenate([quiet, env]).astype(np.float32)
     assert a in offline.text_of(offline.decode(env, 1.0, 200.0))
+
+
+def test_station_working_several_callers_is_running_and_spotted():
+    # 14039.9 KW5CW, running a pileup without a CQ in our copy; RBN spotted it 125 times
+    assert spots_from("K0VK DEKW5CW 5NN TU N8JMHDEKW5CW5NNTBBK KQ4MVW DE KW5CW 5NN ") == {"KW5CW"}
+
+
+def test_ragchew_with_one_partner_is_not_a_runner():
+    assert spots_from("K1AYZ DE W5ZR GM OM K1AYZ DE W5ZR 73 W5ZR DE K1AYZ TU ") == set()
+
+
+def test_call_glued_round_de_comes_apart():
+    from cwskim.spotter import unglue
+    assert unglue("N8JMHDEKW5CW5NN") == ["N8JMH", "DE", "KW5CW", "5NN"]
+    assert unglue("KQ4MVWDEKW5CW") == ["KQ4MVW", "DE", "KW5CW"]

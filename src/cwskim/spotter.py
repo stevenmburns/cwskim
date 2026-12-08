@@ -107,6 +107,12 @@ def unglue(word: str) -> list[str]:
             return ["CQ"] + parts
     if word.startswith("DE") and not is_call(word) and (parts := split_calls(word[2:])):
         return ["DE"] + parts
+    if not is_call(word):                 # "N8JMHDEKW5CW5NN": N8JMH DE KW5CW 5NN
+        i = word.find("DE", 3)
+        while i > 0:
+            if is_call(word[:i]) and (parts := split_calls(word[i + 2:])):
+                return [word[:i], "DE"] + parts
+            i = word.find("DE", i + 1)
     return [word]
 
 
@@ -177,6 +183,8 @@ class CallTracker:
         self.run: list[tuple] = []                   # fragments of a split call: (word, words before it, tag)
         self.tag = None
         self.tags: dict = {}                         # call -> tag when it was last copied
+        self.partners: dict[str, set] = collections.defaultdict(set)   # "X DE call": the Xs call has worked
+        self.cq_copies: list[tuple[str, float]] = []  # copies in calling position, for the skimmer to collect
 
     def add_text(self, text: str, now: float, tag=None) -> list[tuple[str, str]]:
         """Add decoded text; return (call, kind) for calls that just qualified.
@@ -215,6 +223,13 @@ class CallTracker:
             self.worked.add(prev)            # "JA1SKE 5NN": the runner sending JA1SKE a report ("DE KI5OEZ 5NN" is KI5OEZ sending one)
         if word.startswith(("CQ", "TEST")) and is_call(prev):
             self.cq_context.add(prev)        # "TU K1ABC TEST": the call before TEST is the runner
+        # "K0VK DE KW5CW 5NN", "KQ4MVW DE KW5CW": a station sending to one caller after
+        # another is running the frequency, as good as a CQ. In a ragchew it's one partner.
+        if is_call(word) and len(self.words) >= 2 and self.words[-1] == "DE" and is_call(self.words[-2]) \
+                and not related(self.words[-2], word):
+            self.partners[word].add(self.words[-2])
+            if len(self.partners[word]) >= 2:
+                self.cq_context.add(word)
         if is_call(word):
             self._saw(word, self._context(word, list(self.words)), now, self.tag)
         self.words.append(word)
@@ -256,6 +271,7 @@ class CallTracker:
         self.seen[call] = [t for t in self.seen[call] if now - t < self.window_s] + [now]
         if context:
             self.cq_context.add(call)
+            self.cq_copies.append((call, now))
         if tag is not None:
             self.tags[call] = tag
         self._qualify(call, now)

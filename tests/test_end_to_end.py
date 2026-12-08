@@ -191,3 +191,21 @@ def test_spur_at_the_centre_frequency_does_not_hide_a_station_on_it():
         sk.process(iq[i:i + 4800])
     sk.flush()
     assert [s.call for s in sk.spots] == ["W5EWF"]
+
+
+def test_two_single_cqs_minutes_apart_are_spotted():
+    """14064.9 KB5YZY: two clean CQs five minutes apart, each in a channel that closed
+    in between, so neither channel ever had two copies."""
+    fs = 48000
+    st = [synth.Station(call="KB5YZY", offset_hz=1000.0, wpm=22, snr_db=18, text="CQ POTA DE KB5YZY K",
+                        jitter=0.0, gap_s=100.0, start_s=0.5)]
+    iq = synth.render(st, fs, 125, seed=23)
+    sk = Skimmer(fs, 14.06e6, start_time=0)
+    opened = []
+    real_open = sk._open
+    sk._open = lambda k, p90, carry=None: (opened.append(sk.now), real_open(k, p90, carry))
+    for i in range(0, len(iq), 4800):
+        sk.process(iq[i:i + 4800])
+    sk.flush()
+    assert len(opened) == 2                        # the first channel closed before the second CQ
+    assert [s.call for s in sk.spots] == ["KB5YZY"]
