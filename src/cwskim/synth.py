@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import random
+from typing import Iterator
 
 import numpy as np
 
@@ -80,12 +81,30 @@ class Station:
         if self.rise_ms > 0:            # soften the edges: no key clicks
             k = max(1, int(self.rise_ms * 1e-3 * fs))
             w = np.sin(np.linspace(0, np.pi, k)) ** 2
-            env = np.convolve(env, w / w.sum(), mode="same")
+            env = _smooth_keying(env, w / w.sum())
         if self.fade_hz > 0 and self.fade_depth > 0:
             tt = np.arange(n) / fs
             phase = rng.uniform(0, 2 * np.pi)
             env *= 1 - self.fade_depth * 0.5 * (1 + np.sin(2 * np.pi * self.fade_hz * tt + phase))
         return env
+
+    def key_intervals(self, seconds: float, rng: np.random.Generator) -> np.ndarray:
+        """Key-down times as rows of (start, end) seconds: keying()'s timing without
+        the samples."""
+        out = []
+        unit = morse.unit_seconds(self.wpm)
+        t = self.start_s
+        elements = morse.to_elements(self.text)
+        while t < seconds:
+            for down, units in elements:
+                if down and units == 3:
+                    units = self.dah_ratio
+                dur = max(units * unit * (1 + self.jitter * rng.standard_normal()), 0.3 * unit)
+                if down and t < seconds:
+                    out.append((t, min(t + dur, seconds)))
+                t += dur
+            t += self.gap_s
+        return np.asarray(out, dtype=float).reshape(-1, 2)
 
 
 def make_stations(n: int, span_hz: float, seed: int = 1, snr_db: tuple[float, float] = (0, 25),
@@ -129,8 +148,43 @@ def render(stations: list[Station], fs: float, seconds: float, seed: int = 1) ->
     for s in stations:
         amp = np.sqrt(noise_500 * 10 ** (s.snr_db / 10))
         phase = rng.uniform(0, 2 * np.pi)
-        iq += amp * s.keying(fs, n, rng) * np.exp(1j * (2 * np.pi * s.offset_hz * t + phase))
+        env = s.keying(fs, n, rng)
+        on = np.flatnonzero(env)                  # key-up adds nothing: skip it
+        iq[on] += amp * env[on] * np.exp(1j * (2 * np.pi * s.offset_hz * t[on] + phase))
     return iq.astype(np.complex64)
+
+
+def _smooth_keying(env: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """np.convolve(env, v, mode="same"), the same to the bit, for an envelope that is
+    0 and 1 with few edges: away from the edges the result is a constant, so only the
+    stretches near an edge (and the ends, which the convolution pads with zeros) are
+    convolved. At 192 ksps that's a few times faster, which matters on a slow
+    computer (cwskim bench renders a minute of a busy band)."""
+    n, k = len(env), len(v)
+    if n < 4 * k:
+        return np.convolve(env, v, mode="same")
+    off = (k - 1) // 2                            # out[i] = full[i + off]
+    out = env * np.convolve(np.ones(k), v, mode="valid")[0]
+    # out[i] sums env[i+off-k+1 .. i+off]: not constant when an edge falls inside
+    d = np.flatnonzero(np.diff(env)) + 1
+    a = np.clip(d - off, 0, n)
+    b = np.clip(d - off + k - 1, 0, n)
+    spans: list[list[int]] = []
+    for x, y in zip(a.tolist(), b.tolist()):
+        if y <= x:
+            continue
+        if spans and x <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], y)
+        else:
+            spans.append([x, y])
+    for x, y in spans + [[0, k], [n - k, n]]:
+        if x >= k and y <= n - k:
+            out[x:y] = np.convolve(env[x + off - k + 1: y + off], v, mode="valid")
+        else:
+            lo = max(0, x + off - k + 1)
+            full = np.convolve(env[lo: min(n, y + off)], v, mode="full")
+            out[x:y] = full[np.arange(x, y) + off - lo]
+    return out
 
 
 def write_iq_wav(path: str, iq: np.ndarray, fs: int, peak: float | None = None) -> None:
@@ -146,3 +200,47 @@ def write_iq_wav(path: str, iq: np.ndarray, fs: int, peak: float | None = None) 
         w.setsampwidth(2)
         w.setframerate(int(fs))
         w.writeframes(data.tobytes())
+
+
+def render_blocks(stations: list[Station], fs: float, seconds: float, seed: int = 1,
+                  block_s: float = 0.1) -> Iterator[np.ndarray]:
+    """The same kind of band as render(), a block at a time, so a long or wide band
+    never has to fit in memory: render() needs about 60 bytes a sample at once
+    (700 MB for a minute at 192 ksps), more than a small board has to spare. Not the
+    same samples as render() for the same seed."""
+    rng = np.random.default_rng(seed)
+    n = int(fs * seconds)
+    noise_500 = 500.0 / fs
+    plans = []
+    for st in stations:
+        iv = np.round(st.key_intervals(seconds, rng) * fs).astype(np.int64)
+        k = max(1, int(st.rise_ms * 1e-3 * fs)) if st.rise_ms > 0 else 1
+        w = np.sin(np.linspace(0, np.pi, k)) ** 2 if k > 1 else np.ones(1)
+        # Smoothing a key-down interval [a, b) with the raised cosine gives
+        # ramp(i - a) - ramp(i - b): the ramp is the window's running sum.
+        ramp = np.concatenate([[0.0], np.cumsum(w / w.sum())])
+        plans.append(dict(st=st, amp=np.sqrt(noise_500 * 10 ** (st.snr_db / 10)), iv=iv, k=k, ramp=ramp,
+                          phase=rng.uniform(0, 2 * np.pi), fade=rng.uniform(0, 2 * np.pi)))
+    m = max(1, int(block_s * fs))
+    for s0 in range(0, n, m):
+        s1 = min(n, s0 + m)
+        iq = (rng.standard_normal(s1 - s0) + 1j * rng.standard_normal(s1 - s0)) / np.sqrt(2)
+        t = np.arange(s0, s1) / fs
+        for p in plans:
+            st, k, ramp, iv = p["st"], p["k"], p["ramp"], p["iv"]
+            off = (k - 1) // 2
+            # intervals whose smoothed shape reaches into [s0, s1)
+            lo = np.searchsorted(iv[:, 1], s0 + off - k + 1, side="left") if len(iv) else 0
+            hi = np.searchsorted(iv[:, 0], s1 + off, side="left") if len(iv) else 0
+            if hi <= lo:
+                continue
+            env = np.zeros(s1 - s0)
+            for a, b in iv[lo:hi]:
+                i0, i1 = max(s0, a - off), min(s1, b - off + k)
+                x = np.arange(i0, i1) + off
+                env[i0 - s0:i1 - s0] += ramp[np.clip(x - a + 1, 0, k)] - ramp[np.clip(x - b + 1, 0, k)]
+            if st.fade_hz > 0 and st.fade_depth > 0:
+                env *= 1 - st.fade_depth * 0.5 * (1 + np.sin(2 * np.pi * st.fade_hz * t + p["fade"]))
+            on = np.flatnonzero(env)
+            iq[on] += p["amp"] * env[on] * np.exp(1j * (2 * np.pi * st.offset_hz * t[on] + p["phase"]))
+        yield iq.astype(np.complex64)

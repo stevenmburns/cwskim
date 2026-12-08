@@ -147,7 +147,7 @@ class CwDecoder:
         out: list[str] = []
         self.hist = np.concatenate([self.hist, amp])[-self.hist_len:]
         self.noise = RAYLEIGH_MEAN * noise_rms
-        long_sig = float(np.percentile(self.hist, 95))
+        long_sig = float(percentile_rows(self.hist[None, :], 95)[0]) if len(self.hist) else 0.0
         self.valid = long_sig > self.min_snr * self.noise
         self.sig = long_sig
 
@@ -273,14 +273,10 @@ class CwDecoder:
         if len(g) < 8:
             return
         d = np.log(np.sort(np.asarray(g)))
-        best, split = -1.0, 0
-        for i in range(2, len(d) - 1):           # at least two gaps in each group
-            between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
-            if between > best:
-                best, split = between, i
+        split, a, b = otsu(d, 2, 1)              # at least two gaps in each group
         if not split:
             return
-        char, word = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+        char, word = np.exp(a), np.exp(b)
         if word / char >= 1.8:
             target = float(np.clip(min(np.sqrt(char * word), 1.75 * char), 4.0, 14.0))
         elif char > 5.5:                          # one group, all stretched: letters spaced out
@@ -300,13 +296,8 @@ class CwDecoder:
         if len(self.marks) < 4:
             return
         d = np.log(np.sort(np.asarray(self.marks)))
-        best, split = -1.0, 0
-        for i in range(1, len(d)):           # Otsu: the split with most variance between groups
-            w1, w2 = i, len(d) - i
-            between = w1 * w2 * (d[:i].mean() - d[i:].mean()) ** 2
-            if between > best:
-                best, split = between, i
-        short, long_ = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+        split, a, b = otsu(d)                # the split with most variance between groups
+        short, long_ = np.exp(a), np.exp(b)
         if 2.0 <= long_ / short <= 4.5:
             n1, n2 = split, len(d) - split
             est = (short * n1 + long_ / 3 * n2) / (n1 + n2)
@@ -323,13 +314,40 @@ def _two_group_dit(marks: list[float]) -> float | None:
     if len(marks) < 4:
         return None
     d = np.log(np.sort(np.asarray(marks, dtype=float)))
-    best, split = -1.0, 0
-    for i in range(1, len(d)):
-        between = i * (len(d) - i) * (d[:i].mean() - d[i:].mean()) ** 2
-        if between > best:
-            best, split = between, i
-    short, long_ = np.exp(d[:split].mean()), np.exp(d[split:].mean())
+    split, a, b = otsu(d)
+    short, long_ = np.exp(a), np.exp(b)
     if not 2.0 <= long_ / short <= 4.5:
         return None
     n1, n2 = split, len(d) - split
     return float((short * n1 + long_ / 3 * n2) / (n1 + n2))
+
+
+def otsu(d: np.ndarray, first: int = 1, last: int = 0) -> tuple[int, float, float]:
+    """Split sorted values d where the variance between the two groups is largest,
+    trying splits first..len(d)-1-last; return (split, mean below, mean above), or
+    (0, 0, 0) if there is no split to try. Same result as trying each split in a loop,
+    in one pass of cumulative sums."""
+    n = len(d)
+    i = np.arange(first, n - last)
+    if not len(i):
+        return 0, 0.0, 0.0
+    c = np.cumsum(d)
+    m1 = c[i - 1] / i
+    m2 = (c[-1] - c[i - 1]) / (n - i)
+    j = int(np.argmax(i * (n - i) * (m1 - m2) ** 2))
+    return int(i[j]), float(m1[j]), float(m2[j])
+
+
+def percentile_rows(a: np.ndarray, q: float) -> np.ndarray:
+    """np.percentile(a, q, axis=1) (linear interpolation), but partitioning only
+    around the two values it needs: a few times faster than np.percentile (on the
+    skimmer's 4096 bins x 500 frames, and on each block's six seconds here)."""
+    n = a.shape[1]
+    if not len(a) or not n:
+        return np.zeros(len(a), dtype=a.dtype)
+    pos = q / 100 * (n - 1)
+    lo = int(np.floor(pos))
+    hi = min(lo + 1, n - 1)
+    s = np.partition(a, [lo, hi] if hi != lo else [lo], axis=1)
+    t = pos - lo
+    return s[:, lo] + t * (s[:, hi] - s[:, lo])

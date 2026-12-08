@@ -18,7 +18,7 @@ import numpy as np
 
 from .bandplan import digital_windows
 from .channelizer import Stft
-from .decoder import CwDecoder
+from .decoder import CwDecoder, percentile_rows
 from .spotter import CallTracker, Spot, SpotFilter, is_call, truncation
 
 
@@ -92,7 +92,11 @@ class Skimmer:
         self.all_calls = all_calls
         self.on_text = on_text
         self.on_frames = on_frames          # every new block of FFT powers, for displays
-        self.history = np.zeros((0, self.stft.n), dtype=np.float32)
+        # The last history_s of FFT powers, one row per bin (so each bin's frames are
+        # contiguous for the percentiles in detect), as a ring: column _pos is next.
+        self._ring = np.zeros((self.stft.n, self.hist_frames), dtype=np.float32)
+        self._filled = 0
+        self._pos = 0
         self.channels: dict[int, Channel] = {}
         self.filter = SpotFilter()
         self.cq_seen: dict[str, list[tuple[float, float]]] = {}   # call -> (time, Hz) of copies in calling position
@@ -135,8 +139,8 @@ class Skimmer:
         p = self.stft.process(iq)
         if not len(p):
             return
-        self.history = np.concatenate([self.history, p])[-self.hist_frames:]
-        self.noise_power = float(np.median(self.history[:, self.usable].mean(axis=0)))
+        self._push(p)
+        self.noise_power = float(np.median(self._ring[self.usable, :self._filled].mean(axis=1)))
         noise_rms = np.sqrt(self.noise_power)
         self.frames += len(p)
         if self.on_frames:
@@ -144,17 +148,37 @@ class Skimmer:
         for ch in list(self.channels.values()):
             self._feed(ch, np.sqrt(p[:, ch.bin]), noise_rms)
         self._since_detect += len(p)
-        if self._since_detect >= self.detect_every and len(self.history) >= self.hist_frames // 2:
+        if self._since_detect >= self.detect_every and self._filled >= self.hist_frames // 2:
             self._since_detect = 0
             self.detect()
 
+    def _push(self, p: np.ndarray) -> None:
+        """Add frames (rows of p) to the ring, overwriting the oldest."""
+        n = self.hist_frames
+        p = p[-n:]
+        m = len(p)
+        first = min(m, n - self._pos)
+        self._ring[:, self._pos:self._pos + first] = p[:first].T
+        self._ring[:, :m - first] = p[first:].T
+        self._pos = (self._pos + m) % n
+        self._filled = min(n, self._filled + m)
+
+    def _bin_history(self, k: int) -> np.ndarray:
+        """One bin's frames in the ring, oldest first."""
+        row = self._ring[k]
+        if self._filled < self.hist_frames:
+            return row[:self._filled].copy()
+        return np.concatenate([row[self._pos:], row[:self._pos]])
+
     # --- detection -------------------------------------------------------
     def detect(self) -> None:
-        h = self.history
-        p90 = np.percentile(h, 90, axis=0)
-        p10 = np.percentile(h, 10, axis=0)
+        h = self._ring[:, :self._filled]           # frame order doesn't matter here
+        p90 = percentile_rows(h, 90)
         floor = float(np.median(p90[self.usable]))
-        cand = self.allowed & (p90 > floor * 10 ** (self.detect_db / 10)) & (p90 > p10 * 10 ** (self.keyed_db / 10))
+        cand = self.allowed & (p90 > floor * 10 ** (self.detect_db / 10))
+        # the 10th percentile only where it can matter: a few bins, not thousands
+        idx = np.flatnonzero(cand)
+        cand[idx] = p90[idx] > percentile_rows(h[idx], 10) * 10 ** (self.keyed_db / 10)
         # local maxima only (within +-2 bins)
         padded = np.pad(p90, 2, constant_values=0)
         local_max = np.ones(self.stft.n, dtype=bool)
@@ -217,11 +241,11 @@ class Skimmer:
             # moved from a nearby bin: the old channel already decoded the recent history
             # into this call history, so warm up the decoder only
             ch.tracker, ch.text, ch.call = carry.tracker, carry.text, carry.call
-            text = ch.decoder.feed(np.sqrt(self.history[:, k]), np.sqrt(self.noise_power))
+            text = ch.decoder.feed(np.sqrt(self._bin_history(k)), np.sqrt(self.noise_power))
             ch.text = (ch.text + text)[-400:]
             return
         # warm start: decode the history we already have, so the first characters aren't lost
-        self._feed(ch, np.sqrt(self.history[:, k]), np.sqrt(self.noise_power))
+        self._feed(ch, np.sqrt(self._bin_history(k)), np.sqrt(self.noise_power))
 
     def _close(self, b: int, keep: bool = False) -> None:
         """keep: the call history moves to a new channel, so don't flush it here."""
@@ -288,3 +312,4 @@ class Skimmer:
                 self.spots.append(spot)
                 if self.on_spot:
                     self.on_spot(spot)
+
