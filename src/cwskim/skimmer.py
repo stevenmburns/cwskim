@@ -204,7 +204,7 @@ class Skimmer:
         ch.snr_db, ch.wpm = ch.decoder.snr_db, ch.decoder.wpm
         if self.on_text:
             self.on_text(ch, text)
-        self._spot(ch, ch.tracker.add_text(text, self.now))
+        self._spot(ch, ch.tracker.add_text(text, self.now, tag=(ch.decoder.snr_db, ch.decoder.wpm)))
 
     def flush(self) -> None:
         """End of the stream: report the calls still on hold."""
@@ -214,9 +214,11 @@ class Skimmer:
 
     def _spot(self, ch: Channel, calls: list[tuple[str, str]]) -> None:
         for call, kind in calls:
+            # SNR and speed as of when this call was last copied: a held spot goes out
+            # later, perhaps after the station stopped or while another one is sending
+            snr, wpm = ch.tracker.tags.get(call, (ch.snr_db, ch.wpm or ch.decoder.wpm))
             spot = Spot(time=self.start_time + self.now, freq_hz=self.center_hz + ch.offset_hz,
-                        call=call, kind=kind, wpm=ch.wpm or ch.decoder.wpm,
-                        snr_db=ch.snr_db + 10 * np.log10(self.stft.enbw_hz / 500.0))
+                        call=call, kind=kind, wpm=wpm, snr_db=snr + 10 * np.log10(self.stft.enbw_hz / 500.0))
             ch.call = call
             if self.filter.accept(spot):
                 self.spots.append(spot)

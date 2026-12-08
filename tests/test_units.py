@@ -312,3 +312,22 @@ def test_no_joined_call_swallows_the_next_fragment():
 def test_a_channel_with_clean_calls_is_not_junk_despite_qrm():
     from cwskim.skimmer import looks_like_junk
     assert not looks_like_junk(" K6DDJ E KFSWW *SWW C *SWW A6DDW K6DDJ K6DN J A6DDJ K6DDJ *4** ** ** ** ** *IIU *U T A", 22)
+
+
+# --- fifth replay: calling words, glued CQ, the station answering -------------------------
+
+def test_qst_and_slow_cq_put_a_call_in_calling_position():
+    assert spots_from("QST QST QST DE WJ AW A 1AW W1AW QST DE W1AW HR PFB CW50 ") == {"W1AW"}
+    assert spots_from(" T T TR Q C Q C Q C Q DE VE6 C TJ VE6C TJ K C Q C Q DE VE6 C TJ K ") == {"VE6CTJ"}
+
+
+def test_cq_run_into_the_call():
+    assert spots_from("CQCQKG2KJ CQCQCQKG2KJ EG2KJ KG2KW K ") == {"KG2KJ"}
+    assert spots_from("CQ CQ SKCC DE JAFTIUB JR2IUB K CQ CQ SKCC DEJR2IUB JR2IUB K ") == {"JR2IUB"}
+
+
+def test_the_station_answering_a_cq_is_not_spotted():
+    # KU2O answering N7MEB's CQ POTA; VA3TEW calling KI5OEZ
+    assert "KU2O" not in spots_from(" CQ CM PO DE N7M N7MEB KU2O KF 2O? KU2O KU2O X 57N N TBK RR ")
+    assert "VA3TEW" not in spots_from("RQ CQCQN KI5O E Z VA 3TEW VA 3 ? VA3TEW AA E ER SEKIESOEZ 5NN 5NN TX TX "
+                                      "CQ CQ KI5O E Z VA3TEW ")
