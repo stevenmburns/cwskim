@@ -366,6 +366,8 @@ def percentile_rows(a: np.ndarray, q: float) -> np.ndarray:
     """np.percentile(a, q, axis=1) (linear interpolation), but partitioning only
     around the two values it needs: a few times faster than np.percentile (on the
     skimmer's 4096 bins x 500 frames, and on each block's six seconds here)."""
+    if accel is not None and a.dtype == np.float32 and a.ndim == 2:
+        return accel.percentile_rows(a, q)
     n = a.shape[1]
     if not len(a) or not n:
         return np.zeros(len(a), dtype=a.dtype)

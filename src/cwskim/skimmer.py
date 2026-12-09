@@ -16,6 +16,7 @@ from typing import Callable
 
 import numpy as np
 
+from .accel import accel
 from .bandplan import digital_windows
 from .channelizer import Stft
 from .decoder import CwDecoder, percentile_rows
@@ -96,6 +97,7 @@ class Skimmer:
         self._ring = np.zeros((self.stft.n, self.hist_frames), dtype=np.float32)
         self._filled = 0
         self._pos = 0
+        self._sums = np.zeros(self.stft.n)            # each bin's sum over the ring (with accel)
         self.channels: dict[int, Channel] = {}
         self.filter = SpotFilter()
         self.cq_seen: dict[str, list[tuple[float, float]]] = {}   # call -> (time, Hz) of copies in calling position
@@ -129,7 +131,10 @@ class Skimmer:
         if not len(p):
             return
         self._push(p)
-        self.noise_power = float(np.median(self._ring[self.usable, :self._filled].mean(axis=1)))
+        if accel is not None:            # the same mean, from the running sums: no pass over the ring
+            self.noise_power = float(np.median(self._sums[self.usable])) / self._filled
+        else:
+            self.noise_power = float(np.median(self._ring[self.usable, :self._filled].mean(axis=1)))
         noise_rms = np.sqrt(self.noise_power)
         self.frames += len(p)
         if self.on_frames:
@@ -143,6 +148,9 @@ class Skimmer:
 
     def _push(self, p: np.ndarray) -> None:
         """Add frames (rows of p) to the ring, overwriting the oldest."""
+        if accel is not None:
+            self._pos, self._filled = accel.ring_push(self._ring, self._sums, self._pos, self._filled, p)
+            return
         n = self.hist_frames
         p = p[-n:]
         m = len(p)
