@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .accel import accel
+
 
 class Stft:
     def __init__(self, fs: float, bin_hz: float = 47.0, frame_rate: float = 200.0):
@@ -56,8 +58,10 @@ class Stft:
         if count == 0:
             self._buf = buf
             return np.zeros((0, self.n), dtype=np.float32)
+        self._buf = buf[count * self.hop:]
+        if accel is not None:
+            return accel.stft_powers(buf, self.window, self.hop, count, float(self.scale))
         idx = np.arange(self.n)[None, :] + self.hop * np.arange(count)[:, None]
         frames = buf[idx] * self.window
         spec = np.fft.fftshift(np.fft.fft(frames, axis=1), axes=1) * self.scale
-        self._buf = buf[count * self.hop:]
         return (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
