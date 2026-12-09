@@ -1,0 +1,2 @@
+include src/cwskim/_accel.cpp
+recursive-include src/cwskim/third_party *

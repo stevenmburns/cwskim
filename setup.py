@@ -24,6 +24,7 @@ class OptionalBuildExt(build_ext):
 
 setup(
     ext_modules=[Pybind11Extension("cwskim._accel", ["src/cwskim/_accel.cpp"], cxx_std=17,
+                                   depends=["src/cwskim/third_party/pocketfft/pocketfft_hdronly.h"],
                                    extra_compile_args=["-O3", "-ffp-contract=off"])],
     cmdclass={"build_ext": OptionalBuildExt},
 )
