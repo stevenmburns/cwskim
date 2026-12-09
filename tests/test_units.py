@@ -650,3 +650,25 @@ def test_hl2_center_overrides():
         _band_centers(["40"], ["20=14060"])          # not one of the bands
     with pytest.raises(SystemExit):
         _band_centers(["20"], ["20:14060"])          # not BAND=kHz
+
+
+def test_stft_accel_matches_numpy():
+    """The C++ channelizer gives NumPy's powers (to float precision), block by block."""
+    from cwskim import channelizer
+    from cwskim.accel import accel
+    if accel is None:
+        pytest.skip("cwskim._accel is not built")
+    rng = np.random.default_rng(3)
+    for fs in (48000, 96000, 192000):
+        t = np.arange(fs // 2) / fs
+        x = (0.01 * (rng.standard_normal(len(t)) + 1j * rng.standard_normal(len(t)))
+             + 0.5 * np.exp(2j * np.pi * 3000.3 * t)).astype(np.complex64)
+        a, b = channelizer.Stft(fs), channelizer.Stft(fs)
+        try:
+            channelizer.accel = None
+            ref = np.concatenate([a.process(x[i:i + 3333]) for i in range(0, len(x), 3333)])
+        finally:
+            channelizer.accel = accel
+        got = np.concatenate([b.process(x[i:i + 3333]) for i in range(0, len(x), 3333)])
+        assert got.shape == ref.shape and got.dtype == np.float32
+        assert np.abs(got - ref).max() <= 1e-6 * ref.max()
