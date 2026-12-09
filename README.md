@@ -100,6 +100,9 @@ to a WAV, which `cwskim file` can replay later; the centre frequency is read
 from the file name. The live path is tested against a fake radio on
 localhost (`tests/fake_hl2.py`). **It hasn't been tried on a real radio yet.**
 
+[docs/recordings.md](docs/recordings.md) lists real-band recordings from an
+HL2 that you can download and replay, with notes on each.
+
 ## How well it works
 
 All of these are on synthetic bands. SNR is the key-down power over the noise
