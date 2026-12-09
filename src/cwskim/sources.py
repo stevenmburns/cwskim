@@ -137,22 +137,43 @@ def _pcm_to_float(raw: bytes, width: int) -> np.ndarray:
 
 
 class IqRecorder:
-    """Write IQ to a two-channel 32-bit WAV as it arrives (samples in +-1)."""
+    """Write IQ as it arrives (samples in +-1): a 24-bit FLAC if the path ends in
+    .flac, else a two-channel 32-bit WAV.
+
+    The HL2's samples are 24-bit, so the FLAC holds exactly what the radio sent,
+    in much less space than the WAV, and has no size limit; a WAV's header cannot
+    count past 4 GB (about 46 minutes of one band at 192 ksps).
+    """
 
     def __init__(self, path: str, fs: float):
-        self.w = wave.open(path, "wb")
-        self.w.setnchannels(2)
-        self.w.setsampwidth(4)
-        self.w.setframerate(int(fs))
+        self.flac = path.lower().endswith(".flac")
+        if self.flac:
+            self.f = _soundfile().SoundFile(path, "w", samplerate=int(fs), channels=2,
+                                            format="FLAC", subtype="PCM_24")
+        else:
+            self.w = wave.open(path, "wb")
+            self.w.setnchannels(2)
+            self.w.setsampwidth(4)
+            self.w.setframerate(int(fs))
 
     def write(self, iq: np.ndarray) -> None:
+        if self.flac:
+            # 24-bit values at the top of an int32, as soundfile takes them
+            d = np.empty((len(iq), 2), dtype=np.int32)
+            d[:, 0] = np.clip(np.round(iq.real * float(1 << 23)), -(1 << 23), (1 << 23) - 1)
+            d[:, 1] = np.clip(np.round(iq.imag * float(1 << 23)), -(1 << 23), (1 << 23) - 1)
+            self.f.write(d << 8)
+            return
         d = np.empty(2 * len(iq), dtype="<i4")
         d[0::2] = np.clip(np.round(iq.real * 2147483647.0), -2147483647, 2147483647)
         d[1::2] = np.clip(np.round(iq.imag * 2147483647.0), -2147483647, 2147483647)
         self.w.writeframes(d.tobytes())
 
     def close(self) -> None:
-        self.w.close()
+        if self.flac:
+            self.f.close()
+        else:
+            self.w.close()
 
 
 # --- Hermes-Lite 2 -------------------------------------------------------------

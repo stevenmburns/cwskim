@@ -352,7 +352,8 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         os.makedirs(a.record, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
         for b in bands:
-            path = os.path.join(a.record, f"hl2_{b}m_{int(centers[b])}Hz_{a.rate // 1000}k_{stamp}.wav")
+            ext = "wav" if a.record_wav else "flac"
+            path = os.path.join(a.record, f"hl2_{b}m_{int(centers[b])}Hz_{a.rate // 1000}k_{stamp}.{ext}")
             recorders.append(sources.IqRecorder(path, a.rate))
             print(f"recording {path}")
     src.start()
@@ -556,7 +557,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--bands", default="40,20", help=f"comma-separated, from {','.join(BAND_CENTERS)}")
     p.add_argument("--ip", default=None, help="the radio's address; give it for a link-local (169.254.x.x) radio, "
                    "since a plain broadcast may leave on another interface")
-    p.add_argument("--record", default="", help="also save each band's IQ to a WAV in this folder")
+    p.add_argument("--record", default="", help="also save each band's IQ to a 24-bit FLAC in this folder "
+                   "(needs pip install -e '.[flac]')")
+    p.add_argument("--record-wav", action="store_true",
+                   help="record 32-bit WAV instead of FLAC (a WAV stops being valid past 4 GB)")
     p.add_argument("--center", action="append", default=[], metavar="BAND=kHz",
                    help="tune a band's receiver here instead of its usual centre, such as 20=14060 "
                         "(to replay a recording made there); repeat for several bands")
