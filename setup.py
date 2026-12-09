@@ -24,6 +24,6 @@ class OptionalBuildExt(build_ext):
 
 setup(
     ext_modules=[Pybind11Extension("cwskim._accel", ["src/cwskim/_accel.cpp"], cxx_std=17,
-                                   extra_compile_args=["-O3"])],
+                                   extra_compile_args=["-O3", "-ffp-contract=off"])],
     cmdclass={"build_ext": OptionalBuildExt},
 )

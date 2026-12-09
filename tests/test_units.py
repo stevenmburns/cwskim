@@ -672,3 +672,30 @@ def test_stft_accel_matches_numpy():
         got = np.concatenate([b.process(x[i:i + 3333]) for i in range(0, len(x), 3333)])
         assert got.shape == ref.shape and got.dtype == np.float32
         assert np.abs(got - ref).max() <= 1e-6 * ref.max()
+
+
+def test_decoder_accel_matches_numpy():
+    """The C++ array stage and splits give the NumPy decoder's text, speed and levels exactly,
+    clean or noisy (where the text is garbage, it is the same garbage)."""
+    from cwskim import decoder, synth
+    from cwskim.accel import accel
+    if accel is None:
+        pytest.skip("cwskim._accel is not built")
+    fr, fs = 200.0, 8000
+    for seed, wpm, snr in ((1, 34.5, 25.0), (2, 13.5, 13.0), (3, 30.9, 4.6), (4, 23.0, 4.2)):
+        st = [synth.Station(call="K1ABC", offset_hz=0.0, wpm=wpm, snr_db=snr,
+                            text="CQ CQ DE K1ABC K1ABC TEST 5NN TU", start_s=0.5)]
+        iq = synth.render(st, fs, 20.0, seed=seed)
+        amp = 40 * np.abs(iq.reshape(-1, fs // int(fr)).mean(axis=1)).astype(np.float32)
+        noise_rms = float(np.median(amp)) / decoder.RAYLEIGH_MEAN
+        got = []
+        try:
+            for use in (None, accel):
+                decoder.accel = use
+                d = decoder.CwDecoder(fr)
+                text = "".join(d.feed(amp[i:i + 97], noise_rms) for i in range(0, len(amp), 97))
+                got.append((text, d.dit, d.word_dits, d.frame, d.last_mark, d.sig, d.valid, d.state, d.run))
+        finally:
+            decoder.accel = accel
+        assert got[0] == got[1]
+    assert decoder.split_log([3.0, 1.0, 9.0, 1.1, 3.2])[0] == 2

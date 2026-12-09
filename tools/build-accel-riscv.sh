@@ -9,7 +9,7 @@ docker cp $S $C:/tmp/accel
 docker exec $C sh -c '
   BR=/tmp/build/buildroot/output
   cd /tmp/accel
-  $BR/host/bin/riscv64-buildroot-linux-gnu-g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden \
+  $BR/host/bin/riscv64-buildroot-linux-gnu-g++ -O3 -ffp-contract=off -std=c++17 -shared -fPIC -fvisibility=hidden \
     -I pybind11-include -I $BR/staging/usr/include/python3.12 \
     _accel.cpp -o _accel.cpython-312-riscv64-linux-gnu.so
   file _accel.cpython-312-riscv64-linux-gnu.so'
