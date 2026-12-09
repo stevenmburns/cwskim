@@ -72,6 +72,24 @@ def test_flac_is_lossless(tmp_path):
     assert len(a) == len(b) and np.abs(a - b).max() < 1e-6
 
 
+def test_record_flac_directly(tmp_path):
+    """hl2 --record's FLAC holds what the radio sent, bit for bit, written block by block."""
+    pytest.importorskip("soundfile")
+    fs = 48000
+    iq = band(1.5, fs, seed=5, call="K1ABC")
+    on_grid = ((np.round(iq.real / LSB) + 1j * np.round(iq.imag / LSB)) * LSB).astype(np.complex64)
+    on_grid[:2] = [1 - LSB + 1j * (1 - LSB), -1 - 1j]          # the radio's largest values
+    path = tmp_path / "rec.flac"
+    rec = sources.IqRecorder(str(path), fs)
+    for i in range(0, len(on_grid), 4800):
+        rec.write(on_grid[i:i + 4800])
+    rec.close()
+    assert sources.iq_info(str(path)) == (fs, len(on_grid))
+    fs2, blocks = sources.read_iq_wav(str(path))
+    back = np.concatenate(list(blocks))
+    assert fs2 == fs and np.array_equal(back, on_grid)
+
+
 @pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
 def test_replay_through_the_stand_in_radio(tmp_path):
     """Two recordings, the host tunes only one of them: it gets that one, unchanged."""

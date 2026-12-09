@@ -98,14 +98,16 @@ truth.
 (up to 12 with 12-receiver gateware), at 192 ksps by default. It never sets
 MOX, so it cannot transmit. Give the radio's address with `--ip` if it is on
 a link-local (169.254.x.x) network. `--record DIR` also saves each band's IQ
-to a WAV, which `cwskim file` can replay later; the centre frequency is read
-from the file name. The live path is tested against a stand-in radio on
+to a 24-bit FLAC (it needs `pip install -e '.[flac]'`), which `cwskim file` can
+replay later; the centre frequency is read from the file name. The live path is tested against a stand-in radio on
 localhost (`fakeradio.py`). **It hasn't been tried on a real radio yet.**
 
 ## Recordings: FLAC, and playing them back as a radio
 
-`--record` writes 32-bit WAV, but the HL2's samples are 24-bit, so a quarter of
-every file holds nothing. `cwskim flac rec/*.wav` writes each as a 24-bit FLAC
+`--record` writes the HL2's 24-bit samples straight to FLAC, exactly as the
+radio sent them. `--record-wav` writes 32-bit WAV instead, as it used to; a
+quarter of such a file holds nothing, and a WAV stops being valid past 4 GB
+(about 46 minutes of one band at 192 ksps). `cwskim flac rec/*.wav` writes each WAV as a 24-bit FLAC
 next to it, rounds back to exactly the values the radio sent, then reads the
 FLAC back and checks every sample against the WAV. It leaves the WAVs for you to
 delete. `file`, `score`, `offline` and `replay` read either.
