@@ -34,3 +34,11 @@ Five receivers at once, recorded with `--seconds 600`. The N2ADR filter board's 
 | 10 m | [`hl2_10m_28074000Hz_192k_20261209_203634Z.flac`](https://drive.google.com/file/d/1GCczhPfShkGtpl66asL2aqP2W-NAeaPm/view) | 600.1 s | 331,283,601 |
 
 The live skimmer gave only 12 spots across the five bands (it spots CQs only by default), and it fell behind on 20 m, dropping 72 blocks there; the recordings are complete. A few packets arrived late or twice, and the recorder wrote them where they arrived, so a few milliseconds of IQ in each file may be out of order. Those same packets made the run report a nonsensical lost-packet count of about 3 × 2³².
+
+## Results and logs
+
+[`cwskim_results_20261207-09.zip`](https://drive.google.com/file/d/18h3M83zf08WjZ5nJzY1n-RLb7k0u_dNL/view) (20.6 MB) holds the scratch output from working on the skimmer with these and the 7 December recordings. Its `README.txt` explains each part:
+
+- RBN scores of the four 7 December recordings at successive commits, and a station-by-station analysis of what RBN heard and why the skimmer missed it.
+- Element-level dumps of W1AW's channel on 15 m, and the decoded text and waterfalls of each replay.
+- Logs of the live `hl2` sessions, and the full decoded text of the CWT recording above (`rerun20_text.txt`, for issue #12).
