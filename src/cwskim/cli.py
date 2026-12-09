@@ -358,11 +358,15 @@ def cmd_hl2(a: argparse.Namespace) -> None:
             print(f"recording {path}")
     src.start()
     last = last_warn = time.time()
+    samples, stop_at = 0, a.seconds * a.rate if a.seconds else None
     try:
         for blocks in src:
             par.feed(blocks)
             for rec, x in zip(recorders, blocks):
                 rec.write(x)
+            samples += len(blocks[0])
+            if stop_at is not None and samples >= stop_at:
+                break
             par.poll()
             now = time.time()
             if a.text and now - last > a.text:
@@ -566,6 +570,8 @@ def main(argv: list[str] | None = None) -> None:
                         "(to replay a recording made there); repeat for several bands")
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
     p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
+    p.add_argument("--seconds", type=float, default=0,
+                   help="stop after this many seconds of IQ, closing any recordings (default: run until Ctrl+C)")
     p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")
     p.add_argument("--web", type=int, default=0, help="live view in a browser on this port")
     p.add_argument("--block", type=float, default=0.1,
