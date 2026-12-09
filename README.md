@@ -159,13 +159,36 @@ On an 8-core machine, four 96 ksps bands ran 2.6 times faster than in one
 process, with the same spots. On a 4-core Intel N150, one band at 96 ksps
 takes about half a core and one at 192 ksps about a whole core.
 
+### The channelizer in a PolarFire board's fabric
+
+On a PolarFire SoC Discovery Kit whose FPGA holds the channelizer (the
+PolarFire-Discovery repository: `Channelizer.hdl`, built into the board with
+`make ref-build ... CHAN=yes`, its overlay loaded with `make load` in
+`Apps/chan`), the first 192 ksps band's short-time FFT runs in the fabric. The
+fabric DMA controller copies the samples in and the powers out. The other
+bands, and every other rate (the fabric does 4096 points only), stay on the
+CPU, and so does everything with `CWSKIM_NO_FABRIC=1`. `Stft.backend` says
+which one a band got.
+
+The fabric takes the samples as 18-bit integers, the HL2's 24-bit values
+without their 6 low bits (its noise floor is still several steps of the 18),
+and works in fixed point. Against the CPU (`tools/fabric_check.py` on the
+board) every frame agrees to a few millionths of its peak, the noise floor is
+0.1 dB higher, and tones 91 dB under a full-scale carrier stand within 0.1 dB
+of where they do on the CPU. The 328 s 20 m recording of 2026-12-07 20:47Z
+gave the same seven spots both ways; one opened a bin over and a minute later,
+at a lower SNR. The band took 330 s of CPU, against 410 s with the FFT on the
+CPU: the fabric saves about a quarter of a core a band. Of what is left in the
+fabric's path, 11% of a core, half is the processor's side of the 6 DMA copies
+a frame, each with its own interrupt; chaining them is the next step.
+
 ## Files
 
 | File | What |
 |---|---|
 | `morse.py` | The Morse table and timing |
 | `synth.py` | Synthetic bands with known answers; IQ WAV writer |
-| `channelizer.py` | Short-time FFT: wideband IQ to per-bin envelopes |
+| `channelizer.py` | Short-time FFT: wideband IQ to per-bin envelopes, on the CPU or in a PolarFire board's fabric |
 | `decoder.py` | One signal's envelope to text |
 | `spotter.py` | Callsigns in the text to spots; spot format and duplicate filter |
 | `skimmer.py` | Ties it together: detection, channels, decoding, spotting |

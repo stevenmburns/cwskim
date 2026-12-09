@@ -8,16 +8,43 @@ CW decoder needs. One FFT serves every signal in the band.
 Defaults give about 47 Hz bins (Hann: 70 Hz noise bandwidth) and 200 frames a
 second (5 ms), fine enough in time for 50 WPM and in frequency to separate
 stations a couple of hundred Hz apart.
+
+On a PolarFire SoC Discovery Kit whose fabric has the channelizer (the
+PolarFire-Discovery repository: Channelizer.hdl, and the overlay in Apps/chan),
+one Stft in one process can hand the work to the fabric: see fabric_stft.
 """
 from __future__ import annotations
+
+import os
+import sys
 
 import numpy as np
 
 from .accel import accel
 
+# The fabric takes 18-bit samples: cwskim's +-1 floats (the HL2's 24-bit values over 2^23) times 2^17 keep their top
+# 18 bits, and the HL2's noise floor (several hundred 24-bit counts) stays several steps of the 18.
+FABRIC_GAIN = float(1 << 17)
+FABRIC_KEEP = 2      # the fabric's windowed samples carry 2 fraction bits, so its powers are 16 times larger
+
+
+def fabric_stft(window: np.ndarray, hop: int):
+    """The fabric's channelizer as an accel.FabricStft for this window and hop, or None: not on such a board, the
+    overlay not loaded, another frame length, another process already using it, or CWSKIM_NO_FABRIC=1."""
+    if accel is None or not hasattr(accel, "FabricStft") or os.environ.get("CWSKIM_NO_FABRIC") == "1":
+        return None
+    if not any(os.path.exists(f"/sys/class/uio/uio{i}/name") and open(f"/sys/class/uio/uio{i}/name").read().strip()
+               == "chan-window" for i in range(32)):
+        return None
+    try:
+        return accel.FabricStft(window, hop, FABRIC_GAIN)
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"cwskim: channelizer on the CPU, not the fabric: {e}", file=sys.stderr)
+        return None
+
 
 class Stft:
-    def __init__(self, fs: float, bin_hz: float = 47.0, frame_rate: float = 200.0):
+    def __init__(self, fs: float, bin_hz: float = 47.0, frame_rate: float = 200.0, fabric: bool = True):
         self.fs = float(fs)
         self.n = 1 << int(np.ceil(np.log2(fs / bin_hz)))
         self.hop = max(1, int(round(fs / frame_rate)))
@@ -26,6 +53,14 @@ class Stft:
         # on average; then signal powers read directly against the noise.
         self.scale = 1.0 / np.sqrt(np.sum(self.window ** 2))
         self._buf = np.zeros(0, dtype=np.complex64)
+        self._fabric = fabric_stft(self.window, self.hop) if fabric else None
+        # the fabric's powers are |FFT(x gain w 2^KEEP)|^2: this brings them to the scale of the code below
+        self._fabric_scale = float((self.scale / (FABRIC_GAIN * (1 << FABRIC_KEEP))) ** 2)
+
+    @property
+    def backend(self) -> str:
+        """Where the FFTs run: fabric, accel (C++) or numpy."""
+        return "fabric" if self._fabric is not None else "accel" if accel is not None else "numpy"
 
     @property
     def frame_rate(self) -> float:
@@ -51,8 +86,10 @@ class Stft:
         """Feed samples; return the new frames as powers, shape (frames, n).
 
         Bins run from -fs/2 (index 0) to just under +fs/2. Samples that don't
-        yet fill a frame are kept for the next call.
+        yet fill a frame are kept for the next call (in the fabric, if it runs there).
         """
+        if self._fabric is not None:
+            return self._fabric.process(np.asarray(iq, dtype=np.complex64), self._fabric_scale)
         buf = np.concatenate([self._buf, np.asarray(iq, dtype=np.complex64)])
         count = 0 if len(buf) < self.n else 1 + (len(buf) - self.n) // self.hop
         if count == 0:

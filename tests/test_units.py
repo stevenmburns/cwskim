@@ -699,3 +699,10 @@ def test_decoder_accel_matches_numpy():
             decoder.accel = accel
         assert got[0] == got[1]
     assert decoder.split_log([3.0, 1.0, 9.0, 1.1, 3.2])[0] == 2
+
+
+def test_stft_without_the_fabric_uses_the_cpu():
+    """Off the PolarFire board (or with CWSKIM_NO_FABRIC=1) Stft runs where it always did."""
+    from cwskim.channelizer import Stft
+    assert Stft(192000.0).backend in ("accel", "numpy")
+    assert Stft(192000.0, fabric=False).backend in ("accel", "numpy")
