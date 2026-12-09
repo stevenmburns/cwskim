@@ -69,6 +69,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/cwskim bench --bands 3  # will this computer keep up? CPU per band on a busy synthetic band
 .venv/bin/cwskim flac rec/*.wav   # recordings to FLAC, losing nothing (needs pip install -e '.[flac]')
 .venv/bin/cwskim replay rec/*.flac   # act as an HL2 that plays them, for hl2 --ip on another computer
+.venv/bin/cwskim ft8 rec/*.flac -v  # FT8 (or --mode ft4) in a recording, decoded by WSJT-X's jt9
 .venv/bin/pytest
 ```
 
@@ -206,6 +207,7 @@ a frame, each with its own interrupt; chaining them is the next step.
 | `offline.py` | Whole-over decoding, a yardstick for the live decoder |
 | `score.py` | A recording's spots and misses against the Reverse Beacon Network |
 | `bench.py` | CPU per band on this computer, by stage |
+| `ft8.py` | FT8 and FT4 in a recording: USB audio per UTC slot, decoded by WSJT-X's `jt9`, and the recording's true start time from the decodes' DT |
 | `cli.py` | `cwskim demo / sweep / synth / file / offline / hl2 / score / bench` |
 
 MIT licensed. Written by Steve KK7KNB with Claude Code.

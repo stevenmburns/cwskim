@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
 import time
 
@@ -504,6 +505,43 @@ def _server(a: argparse.Namespace):
     return SpotServer(a.telnet)
 
 
+def cmd_ft8(a: argparse.Namespace) -> None:
+    from . import ft8
+    out = open(a.out, "w") if a.out else None
+    for path in a.wav:
+        start = ft8.recording_start(path)
+        if start is None:
+            start = _recording_start(path)
+        rec = ft8.Recording(path, _center_of(path, a.center), start, swap_iq=a.swap_iq)
+        dial = a.dial * 1e3 if a.dial else ft8.dial_for(rec, a.mode)
+        print(f"{os.path.basename(path)}: {rec.length_s:.0f} s, {a.mode.upper()} at {dial / 1e3:.3f} kHz")
+        if a.sweep:
+            print("  offset  decodes  median DT   (offset: seconds the recording really started after its name)")
+            for off, n, dt in ft8.sweep(rec, a.mode, dial, slots_per_try=a.sweep_slots):
+                print(f"  {off:+6.2f}  {n:7d}  {dt:+9.2f}", flush=True)
+            continue
+        if a.offset == "auto":
+            offset, n = ft8.estimate_offset(rec, a.mode, dial)
+            print(f"  offset {offset:+.2f} s (median DT of {n} decodes in the first slots; --offset to set it)")
+        else:
+            offset = float(a.offset)
+
+        def slot(t, got):
+            print(f"  {time.strftime('%H:%M:%S', time.gmtime(t))}  {len(got)} decodes", flush=True)
+            for d in got:
+                if out:
+                    out.write(str(d) + "\n")
+                if a.verbose:
+                    print("   ", d)
+        d = ft8.decode(rec, a.mode, dial, offset, a.depth, max_slots=a.slots, on_slot=slot)
+        calls = {w for x in d for w in x.message.split()[1:2] if not w.startswith("<")}
+        dts = [x.dt for x in d]
+        print(f"  {len(d)} decodes, {len(calls)} calls; DT median {statistics.median(dts) if dts else float('nan'):+.2f} s")
+        rec.close()
+    if out:
+        out.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="cwskim", description="A small CW skimmer.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -624,6 +662,22 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--block", type=float, default=0.1, help="seconds of IQ handled at a time (hl2 --block)")
     p.add_argument("--seed", type=int, default=3)
     p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("ft8", help="decode FT8 or FT4 in a recording with WSJT-X's jt9")
+    p.add_argument("wav", nargs="+", help="IQ recordings (WAV or FLAC) from `cwskim hl2 --record`")
+    p.add_argument("--mode", choices=["ft8", "ft4"], default="ft8")
+    p.add_argument("--dial", type=float, default=None, help="dial frequency, kHz (default: the standard one in the band)")
+    p.add_argument("--offset", default="auto",
+                   help="seconds the recording really started after the time in its name, or 'auto' (default)")
+    p.add_argument("--sweep", action="store_true", help="decode a few slots at a range of offsets and print the table")
+    p.add_argument("--sweep-slots", type=int, default=3, help="slots per offset for --sweep")
+    p.add_argument("--slots", type=int, default=None, help="decode only the first N slots")
+    p.add_argument("--depth", type=int, default=3, choices=[1, 2, 3], help="jt9 decoding depth")
+    p.add_argument("--center", type=float, default=None, help="centre frequency, Hz, if the name doesn't give it")
+    p.add_argument("--swap-iq", action="store_true", help="the recording has I and Q swapped")
+    p.add_argument("--out", default="", help="also write the decodes to this file")
+    p.add_argument("-v", "--verbose", action="store_true", help="print every decode")
+    p.set_defaults(fn=cmd_ft8)
 
     a = ap.parse_args(argv)
     a.fn(a)
