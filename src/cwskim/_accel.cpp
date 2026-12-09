@@ -14,11 +14,18 @@
 
 #include <pybind11/stl.h>
 
-#if defined(__linux__)               // receive_iq needs recvmmsg and ppoll
+#if defined(__linux__)               // receive_iq needs recvmmsg and ppoll; FabricStft, UIO and mmap
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
+
+#include <fstream>
+#include <string>
 #endif
 
 #include <algorithm>
@@ -362,6 +369,242 @@ std::pair<int, int> ring_push(py::array_t<float, py::array::c_style> ring, py::a
 
 }  // namespace
 
+#if defined(__linux__)
+// --- the channelizer in the PolarFire board's fabric ------------------------------
+// FabricStft does stft_powers's work in the FPGA fabric of a PolarFire SoC Discovery Kit whose design has the
+// channelizer (PolarFire-Discovery, Channelizer.hdl; make ref-build CHAN=yes) and whose overlay is loaded
+// (Apps/chan: a UIO device named chan-window). The fabric DMA controller (UIO dma-controller@60010000) copies the
+// samples from a u-dma-buf buffer into the channelizer's window and each frame's powers back out, through the cached
+// view of the buffer (udmabuf-ddr-c0), which the fabric sees coherently.
+//
+// Samples go in as 18-bit integers, x * gain rounded and clipped; the fabric's powers are |FFT(x gain w 2^KEEP)|^2
+// in float32, from -fs/2 up, with the window w as 2^16 w rounded. One process holds the channelizer at a time (an
+// exclusive flock on the window and on the DMA controller); a second FabricStft fails to open.
+//
+// The window holds a sample back while two frames wait to be read, and a held write would stall the DMA controller.
+// So process() never sends a sample past the one that makes the next frame due before it has read that frame.
+
+class FabricStft {
+public:
+    FabricStft(py::array_t<float, py::array::c_style | py::array::forcecast> window, int hop, float gain)
+        : n_(static_cast<int>(window.size())), hop_(hop), gain_(gain), due_(n_)
+    {
+        if (n_ < 16 || (n_ & (n_ - 1))) throw std::invalid_argument("frame length must be a power of two");
+        if (hop < 1 || hop > 65535) throw std::invalid_argument("hop must be 1 to 65535");
+        win_fd_ = open_locked(uio("chan-window"), "the channelizer's window (chan-window: load the overlay, Apps/chan)");
+        dma_fd_ = open_locked(uio("dma-controller@60010000"), "the fabric DMA controller");
+        w_ = static_cast<volatile uint32_t*>(map(win_fd_, 0x4000, "chan-window"));
+        dma_ = static_cast<volatile uint32_t*>(map(dma_fd_, 0x1000, "the DMA controller"));
+        buf_fd_ = ::open("/dev/udmabuf-ddr-c0", O_RDWR);
+        if (buf_fd_ < 0) throw std::system_error(errno, std::generic_category(), "/dev/udmabuf-ddr-c0");
+        buf_ = static_cast<uint32_t*>(map(buf_fd_, BufBytes, "/dev/udmabuf-ddr-c0"));
+        const uint32_t params = w_[RegParams];
+        if ((1 << (params & 0xFF)) != n_ || ((params >> 8) & 0xFF) != 18 || ((params >> 16) & 0xFF) != 2)
+            throw std::runtime_error("the channelizer is " + std::to_string(1 << (params & 0xFF)) +
+                                     " points, IN_W " + std::to_string((params >> 8) & 0xFF) + ", KEEP " +
+                                     std::to_string((params >> 16) & 0xFF) + "; this needs " + std::to_string(n_) +
+                                     ", 18 and 2");
+        // Every event can interrupt (Board/Peripherals.md in PolarFire-Discovery): an event the mask holds back never
+        // leaves the controller's queue, and without the mask the controller stops after one copy. The kernel clears
+        // only the completion event, so copy() clears any error itself.
+        dma_[DmaIntMask] = 0xF;
+        w_[RegHop] = static_cast<uint32_t>(hop);
+        w_[RegWinAddr] = 0;
+        const float* wp = window.data();
+        for (int i = 0; i < n_; ++i) {
+            const double v = std::ldexp(static_cast<double>(wp[i]), 16);
+            const long q = static_cast<long>(v >= 0 ? std::floor(v + 0.5) : -std::floor(-v + 0.5));
+            if (q < -(1L << 17) || q >= (1L << 17)) throw std::invalid_argument("window values must be in (-2, 2)");
+            w_[RegWinData] = static_cast<uint32_t>(q) & 0x3FFFF;
+        }
+        w_[RegControl] = 1;              // a fresh stream: no samples, no frames
+        w_[RegStatus] = StatusUnderflow;
+    }
+
+    ~FabricStft()
+    {
+        if (buf_) ::munmap(buf_, BufBytes);
+        if (w_) ::munmap(const_cast<uint32_t*>(w_), 0x4000);
+        if (dma_) ::munmap(const_cast<uint32_t*>(dma_), 0x1000);
+        for (int fd : {buf_fd_, dma_fd_, win_fd_})
+            if (fd >= 0) ::close(fd);
+    }
+
+    int n() const { return n_; }
+    long long frames() const { return frames_; }
+
+    // Where process() spent its time, in seconds: wall time of converting the samples, copying them in, waiting for
+    // each frame, copying its powers out and scaling them; and the thread's CPU time over the copies (the rest is
+    // computation, all CPU).
+    py::dict timing() const
+    {
+        py::dict d;
+        for (int i = 0; i < NT; ++i) d[TNames[i]] = t_[i];
+        d["copies"] = copies_;
+        d["copy_cpu"] = copy_cpu_;
+        return d;
+    }
+
+    // Feeds samples and returns the frames they complete, (frames, n) powers times out_scale.
+    py::array_t<float> process(py::array_t<cf, py::array::c_style | py::array::forcecast> iq, float out_scale)
+    {
+        const cf* x = iq.data();
+        const long long m = iq.size();
+        // the frames these samples complete: frame k is due once due_ + k hop samples have been sent
+        const long long count = sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_;
+        py::array_t<float> a({static_cast<py::ssize_t>(count), static_cast<py::ssize_t>(n_)});
+        float* o = a.mutable_data();
+        {
+            py::gil_scoped_release release;
+            const float lim = static_cast<float>((1 << 17) - 1);
+            long long at = 0, made = 0;
+            while (at < m) {
+                // the samples up to the one that makes the next frame due, at most what the buffer holds
+                const long long take = std::min({m - at, due_ - sent_, static_cast<long long>(SampleWords / 2)});
+                double t0 = now();
+                const float* xf = reinterpret_cast<const float*>(x + at);
+                for (long long i = 0; i < 2 * take; ++i) {           // re, im, re, im ...
+                    const float v = std::clamp(xf[i] * gain_, -lim - 1, lim);
+                    buf_[i] = static_cast<uint32_t>(static_cast<int32_t>(v + (v < 0 ? -0.5f : 0.5f)));   // ties away from 0
+                }
+                double t1 = now();
+                t_[TConvert] += t1 - t0;
+                for (uint32_t done = 0, bytes = static_cast<uint32_t>(take * 8); done < bytes; done += MaxCopy)
+                    copy(BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done));
+                t0 = now();
+                t_[TIn] += t0 - t1;
+                at += take;
+                sent_ += take;
+                if (sent_ < due_) continue;
+                // a frame is due: wait for it and read it out
+                for (int spin = 0; !(w_[RegStatus] & StatusReady); ++spin)
+                    if (spin > 1000000) throw std::runtime_error("the channelizer's frame never became ready");
+                t1 = now();
+                t_[TWait] += t1 - t0;
+                for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 4; done < bytes; done += MaxCopy)
+                    copy(WinPowers, BufPhys + PowerOffset + done, std::min(MaxCopy, bytes - done));
+                t0 = now();
+                t_[TOut] += t0 - t1;
+                const float* p = reinterpret_cast<const float*>(buf_ + PowerOffset / 4);
+                float* row = o + static_cast<size_t>(made++) * n_;
+                for (int k = 0; k < n_; ++k) row[k] = p[k] * out_scale;
+                if (w_[RegStatus] & StatusUnderflow) throw std::runtime_error("a power read found the channelizer empty");
+                t_[TScale] += now() - t0;
+                due_ += hop_;
+                ++frames_;
+            }
+        }
+        return a;
+    }
+
+private:
+    static constexpr unsigned RegControl = 0x2000 / 4, RegHop = 0x2004 / 4, RegWinAddr = 0x2008 / 4,
+                              RegWinData = 0x200C / 4, RegStatus = 0x2010 / 4, RegParams = 0x2018 / 4;
+    static constexpr uint32_t StatusReady = 1, StatusUnderflow = 2;
+    static constexpr uint32_t WinSamples = 0x60020000u, WinPowers = 0x60021000u;
+    static constexpr uint32_t BufPhys = 0x88000000u;     // udmabuf-ddr-c0
+    static constexpr size_t BufBytes = 1u << 20;         // samples in the first half, a frame of powers in the second
+    static constexpr uint32_t PowerOffset = 1u << 19;
+    static constexpr size_t SampleWords = PowerOffset / 4;
+    static constexpr uint32_t MaxCopy = 4096;            // the DMA controller's largest copy, as Apps/common uses it
+    // CoreAXI4DMAController (Board/Peripherals.md, Apps/common/dma_controller.hpp in PolarFire-Discovery)
+    static constexpr unsigned DmaStart = 0x04 / 4, DmaIntStatus = 0x10 / 4, DmaIntMask = 0x14 / 4, DmaIntClear = 0x18 / 4,
+                              DmaDesc0 = 0x60 / 4;
+    static constexpr uint32_t DmaArmed = (1u << 15) | (1u << 14) | (1u << 13) | (1u << 12) | (1u << 2) | 1u;
+
+    static std::string uio(const char* name)
+    {
+        for (int i = 0; i < 32; ++i) {
+            std::ifstream f("/sys/class/uio/uio" + std::to_string(i) + "/name");
+            std::string s;
+            if (f && std::getline(f, s) && s == name) return "/dev/uio" + std::to_string(i);
+        }
+        throw std::runtime_error(std::string("no UIO device named ") + name);
+    }
+
+    static int open_locked(const std::string& path, const char* what)
+    {
+        const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), std::string(what) + " " + path);
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            throw std::runtime_error(std::string(what) + " is in use by another process");
+        }
+        return fd;
+    }
+
+    static void* map(int fd, size_t bytes, const char* what)
+    {
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), std::string("mmap ") + what);
+        return p;
+    }
+
+    // One copy on descriptor 0, waiting for its interrupt (UIO: write 1 to re-enable, read the count).
+    void copy(uint32_t src, uint32_t dst, uint32_t bytes)
+    {
+        const double c0 = cpu();
+        ++copies_;
+        io_fence();                                      // the samples' stores reach memory before the copy starts
+        volatile uint32_t* d = dma_ + DmaDesc0;
+        d[1] = bytes;
+        d[2] = src;
+        d[3] = dst;
+        d[4] = 0;
+        d[0] = DmaArmed;
+        dma_[DmaStart] = 1;
+        pollfd p{dma_fd_, POLLIN, 0};
+        uint32_t events;
+        const bool done = ::poll(&p, 1, 2000) > 0 && ::read(dma_fd_, &events, 4) == 4;
+        const uint32_t err = dma_[DmaIntStatus] & 0xE;
+        if (!done && !err) throw std::runtime_error("the DMA controller did not finish a copy within 2 s");
+        if (err) {
+            dma_[DmaIntClear] = err;
+            throw std::runtime_error("the DMA controller reported an error copying to or from the channelizer");
+        }
+        io_fence();                                      // and the powers are read after it finished
+        copy_cpu_ += cpu() - c0;
+    }
+
+    static double now()
+    {
+        timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return t.tv_sec + 1e-9 * t.tv_nsec;
+    }
+
+    static double cpu()
+    {
+        timespec t;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return t.tv_sec + 1e-9 * t.tv_nsec;
+    }
+
+    static void io_fence()
+    {
+#if defined(__riscv)
+        asm volatile("fence iorw, iorw" ::: "memory");   // orders memory against the device's registers too
+#else
+        __sync_synchronize();
+#endif
+    }
+
+    int n_, hop_;
+    float gain_;
+    int win_fd_ = -1, dma_fd_ = -1, buf_fd_ = -1;
+    volatile uint32_t* w_ = nullptr;
+    volatile uint32_t* dma_ = nullptr;
+    uint32_t* buf_ = nullptr;
+    long long sent_ = 0, frames_ = 0;
+    enum { TConvert, TIn, TWait, TOut, TScale, NT };
+    static constexpr const char* TNames[NT] = {"convert", "copy_in", "wait", "copy_out", "scale"};
+    double t_[NT] = {};
+    double copy_cpu_ = 0;
+    long long copies_ = 0;
+    long long due_;                                      // samples sent when the next frame is due
+};
+#endif  // __linux__
+
 PYBIND11_MODULE(_accel, m) {
     m.doc() = "C++ for cwskim's costliest stages (optional; NumPy is the fallback)";
     m.def("stft_powers", &stft_powers, py::arg("buf"), py::arg("window"), py::arg("hop"), py::arg("count"),
@@ -370,6 +613,13 @@ PYBIND11_MODULE(_accel, m) {
 #if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
+    py::class_<FabricStft>(m, "FabricStft", "The channelizer in a PolarFire board's fabric (see channelizer.py)")
+        .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float>(),
+             py::arg("window"), py::arg("hop"), py::arg("gain"))
+        .def("process", &FabricStft::process, py::arg("iq"), py::arg("out_scale"))
+        .def_property_readonly("n", &FabricStft::n)
+        .def_property_readonly("frames", &FabricStft::frames)
+        .def("timing", &FabricStft::timing);
 #endif
     m.def("percentile_rows", &percentile_rows, py::arg("a"), py::arg("q"),
           "Each row's q-th percentile (linear interpolation), as decoder.percentile_rows.");
