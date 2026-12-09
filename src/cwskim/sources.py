@@ -17,6 +17,8 @@ from typing import Iterator
 
 import numpy as np
 
+from .accel import accel
+
 # --- WAV ---------------------------------------------------------------------
 
 def read_iq_wav(path: str, block_s: float = 0.1, swap_iq: bool = False) -> tuple[float, Iterator[np.ndarray]]:
@@ -280,6 +282,8 @@ class HL2Source:
         raw: list[bytes] = []
         last_seq, sent, t0 = None, 0, time.monotonic()
         self.sock.setblocking(False)
+        if accel is not None:
+            return self._run_accel(per_packet)
         while not self._stop.is_set():
             now = time.monotonic() - t0
             while sent < now * TX_PACKETS_PER_S:
@@ -304,6 +308,32 @@ class HL2Source:
             if len(raw) * per_packet >= self.block:
                 x = parse_packets(raw, self.nrx)
                 raw = []
+                try:
+                    self.q.put_nowait([np.ascontiguousarray(x[:, k]) for k in range(self.nrx)])
+                except queue.Full:
+                    self.dropped += 1
+                    self.lost_packets += len(x) // per_packet
+
+    def _run_accel(self, per_packet: int) -> None:
+        """_run with the receiving and unpacking in C++ (accel.receive_iq), which takes
+        every waiting packet in one call; this loop sends the host's packets between calls."""
+        parts: list[np.ndarray] = []
+        have, last_seq, sent, t0 = 0, -1, 0, time.monotonic()
+        room = -(-self.block // per_packet) * per_packet             # whole packets, at least a block
+        while not self._stop.is_set():
+            now = time.monotonic() - t0
+            while sent < now * TX_PACKETS_PER_S:
+                self._send()
+                sent += 1
+            x, lost, gaps, last_seq, _ = accel.receive_iq(self.sock.fileno(), self.nrx, room - have, 0.002, last_seq)
+            self.lost_packets += lost
+            self.dropped += gaps
+            if len(x):
+                parts.append(x)
+                have += len(x)
+            if have >= self.block:
+                x = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                parts, have = [], 0
                 try:
                     self.q.put_nowait([np.ascontiguousarray(x[:, k]) for k in range(self.nrx)])
                 except queue.Full:
