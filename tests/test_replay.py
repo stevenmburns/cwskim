@@ -1,4 +1,4 @@
-"""Recordings as FLAC, and played back through the stand-in radio (real time: a few seconds)."""
+"""Recordings as FLAC, and played back through the stand-in radio (real time: about 20 s)."""
 import socket
 import wave
 
@@ -104,3 +104,31 @@ def test_replay_through_the_stand_in_radio(tmp_path):
     other = np.concatenate(list(sources.read_iq_wav(paths["40"])[1]))[:len(rx)]
     assert np.array_equal(rx, want)                         # the recording, bit for bit
     assert np.abs(rx - other).max() > 100 * LSB
+
+
+@pytest.mark.skipif(not port_free(1024), reason="UDP port 1024 is in use")
+def test_replay_at_half_rate_on_a_new_centre(tmp_path):
+    """A 192 ksps recording at 14.060 MHz, played at 96 ksps centred on 14.050: the station
+    keeps its own frequency, so the skimmer spots it where it was."""
+    from cwskim.cli import replay_feeds
+    from cwskim.skimmer import Skimmer
+    fs, seconds = 192000, 22.0                                # the first spot comes about 16 s in
+    st = [synth.Station(call="K1ABC", offset_hz=-5000.0, wpm=26, snr_db=20, text="CQ TEST K1ABC K1ABC",
+                        jitter=0.0, gap_s=0.5, start_s=0.3)]
+    path = tmp_path / "hl2_20m_14060000Hz_192k_20261208_120000Z.wav"
+    record(path, 0.01 * synth.render(st, fs, seconds, seed=7), fs)
+    feeds = replay_feeds([str(path)], rate=96000, center=["20=14050"])
+    assert feeds[0].center_hz == 14.050e6 and feeds[0].fs == 96000
+    with FakeHL2(feeds):
+        sk = Skimmer(96000, 14.050e6)
+        src = sources.HL2Source("127.0.0.1", [14.050e6], rate=96000, block_s=0.1)
+        src.start()
+        have = 0
+        for blocks in src:
+            sk.process(blocks[0])
+            have += len(blocks[0])
+            if sk.spots or have >= (seconds - 1) * 96000:
+                break
+        src.stop()
+    spots = [(s.call, round(s.freq_hz / 100)) for s in sk.spots]
+    assert ("K1ABC", 140550) in spots, spots                  # 14055.0 kHz, as recorded

@@ -397,15 +397,50 @@ def _say_excluded(a: argparse.Namespace, center: float, fs: float) -> None:
         print("not skimming " + ", ".join(f"{n} {lo / 1e3:.1f}-{hi / 1e3:.1f}" for n, lo, hi in w) + " kHz")
 
 
-def cmd_replay(a: argparse.Namespace) -> None:
-    from .fakeradio import FakeHL2, Feed
+def replay_feeds(paths: list[str], rate: int = 0, center: list[str] | None = None, swap_iq: bool = False,
+                 loop: bool = False) -> list:
+    """The feeds `replay` plays: each recording at its own rate, or at half of it, moved to a new centre
+    with --center BAND=kHz."""
+    from .fakeradio import Feed
+    from .resample import Decimator2
+    recentre = {}
+    for o in center or []:
+        band, _, khz = o.partition("=")
+        try:
+            recentre[band] = float(khz) * 1e3
+        except ValueError:
+            sys.exit(f"--center {o}: give BAND=kHz, such as 20=14050")
     feeds = []
-    for path in a.recordings:
-        center = _center_of(path, None)
+    for path in paths:
+        name = os.path.basename(path)
+        old = _center_of(path, None)
         fs, _ = sources.iq_info(path)
-        feeds.append(Feed(os.path.basename(path), center, fs,
-                          lambda path=path: sources.read_iq_wav(path, swap_iq=a.swap_iq)[1], loop=a.loop))
-        print(f"{os.path.basename(path)}: {center / 1e3:.1f} kHz, {fs / 1e3:g} ksps")
+        m = re.match(r"hl2_(\d+)m_", name)
+        new = recentre.get(m.group(1) if m else "", old)
+        out = rate or fs
+        if out == fs and new != old:
+            sys.exit(f"--center {name}: moving the centre needs --rate {int(fs // 2)} (half of {fs / 1e3:g} ksps)")
+        if out not in (fs, fs / 2):
+            sys.exit(f"{name} is {fs / 1e3:g} ksps: --rate can be that or half of it")
+
+        def blocks(path=path, fs=fs, out=out, shift=old - new):
+            x = sources.read_iq_wav(path, swap_iq=swap_iq)[1]
+            if out == fs:
+                return x
+            # Halve the rate, shifting first so the new centre lands at 0 Hz: a signal at
+            # offset f from the old centre is at f + (old - new) from the new one.
+            d = Decimator2(fs, shift_hz=shift)
+            return (d.process(b) for b in x)
+
+        feeds.append(Feed(name, new, out, blocks, loop=loop))
+        print(f"{name}: {old / 1e3:.1f} kHz, {fs / 1e3:g} ksps"
+              + (f", played at {new / 1e3:.1f} kHz, {out / 1e3:g} ksps" if (out, new) != (fs, old) else ""))
+    return feeds
+
+
+def cmd_replay(a: argparse.Namespace) -> None:
+    from .fakeradio import FakeHL2
+    feeds = replay_feeds(a.recordings, a.rate, a.center, a.swap_iq, a.loop)
     radio = FakeHL2(feeds, bind=a.bind, port=a.port, receivers=a.receivers,
                     log=lambda msg: print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True))
     rates = sorted({int(f.fs) for f in feeds})
@@ -552,6 +587,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--port", type=int, default=1024)
     p.add_argument("--receivers", type=int, default=None, help="receivers the gateware claims (default: one per recording)")
     p.add_argument("--loop", action="store_true", help="start each recording again when it ends")
+    p.add_argument("--rate", type=int, default=0,
+                   help="play at this rate: the recordings' own, or half of it (filtered, then every second sample)")
+    p.add_argument("--center", action="append", default=[], metavar="BAND=kHz",
+                   help="with --rate at half, also move a band's centre here, such as 20=14050, "
+                        "so the narrower band keeps the part you want; repeat for several bands")
     p.add_argument("--swap-iq", action="store_true", help="the recordings have I and Q swapped")
     p.set_defaults(fn=cmd_replay)
 
