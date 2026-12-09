@@ -367,7 +367,7 @@ def cmd_hl2(a: argparse.Namespace) -> None:
             if a.text and now - last > a.text:
                 last = now
                 rows = [row for b in par.bands for row in b.channels]
-                print(f"--- {time.strftime('%H:%M:%S')}  radio dropped {src.dropped}  |  {par.status()}\n"
+                print(f"--- {time.strftime('%H:%M:%S')}  radio lost {src.lost_packets} packets  |  {par.status()}\n"
                       f"{_channel_table(rows)}", flush=True)
             slow = [b for b in par.bands if b.behind_s > 3.0]
             if slow and now - last_warn > 30:
@@ -381,7 +381,7 @@ def cmd_hl2(a: argparse.Namespace) -> None:
         for rec in recorders:
             rec.close()
         par.close()
-        print(f"stopped; {sum(b.spots for b in par.bands)} spots, radio dropped {src.dropped}; {par.status()}")
+        print(f"stopped; {sum(b.spots for b in par.bands)} spots, radio lost {src.lost_packets} packets; {par.status()}")
 
 
 def _exclude(a: argparse.Namespace):

@@ -192,18 +192,27 @@ def parse_packet(pkt: bytes, nrx: int) -> np.ndarray | None:
     """
     if len(pkt) != 1032 or pkt[:4] != b"\xef\xfe\x01\x06":
         return None
+    x = parse_packets([pkt], nrx)
+    return x if len(x) else None
+
+
+def parse_packets(pkts: list[bytes], nrx: int) -> np.ndarray:
+    """Many data packets at once (see parse_packet), shape (n, nrx). Packets that
+    aren't IQ data are skipped. One NumPy pass for the lot: on a slow processor,
+    NumPy's cost per call, not per sample, is what limits a packet at a time."""
+    pkts = [p for p in pkts if len(p) == 1032 and p[:4] == b"\xef\xfe\x01\x06"]
+    if not pkts:
+        return np.zeros((0, nrx), np.complex64)
     step = 6 * nrx + 2
     nsamp = 504 // step
-    out = []
-    for f in (pkt[8:520], pkt[520:1032]):
-        if f[:3] != b"\x7f\x7f\x7f":
-            continue
-        b = np.frombuffer(f[8:8 + nsamp * step], np.uint8).reshape(nsamp, step)[:, :6 * nrx]
-        b = b.reshape(nsamp, nrx, 2, 3).astype(np.int32)
-        v = (b[..., 0] << 16) | (b[..., 1] << 8) | b[..., 2]
-        v = np.where(v & 0x800000, v - 0x1000000, v).astype(np.float32) / 2 ** 23
-        out.append(v[..., 0] - 1j * v[..., 1])
-    return np.concatenate(out).astype(np.complex64) if out else None
+    frames = np.frombuffer(b"".join(pkts), np.uint8).reshape(-1, 1032)[:, 8:].reshape(-1, 512)
+    frames = frames[(frames[:, 0] == 0x7F) & (frames[:, 1] == 0x7F) & (frames[:, 2] == 0x7F)]
+    b = frames[:, 8:8 + nsamp * step].reshape(-1, step)[:, :6 * nrx].reshape(-1, nrx, 2, 3).astype(np.int32)
+    v = (b[..., 0] << 16) | (b[..., 1] << 8) | b[..., 2]
+    v = ((v ^ 0x800000) - 0x800000).astype(np.float32) * np.float32(1 / 2 ** 23)    # sign-extend 24 bits
+    out = np.empty(v.shape[:2], np.complex64)
+    out.real, out.imag = v[..., 0], -v[..., 1]
+    return out
 
 
 class HL2Source:
@@ -236,7 +245,8 @@ class HL2Source:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
         self.sock.bind(("", 0))
         self.seq = 0
-        self.dropped = 0
+        self.dropped = 0             # gaps in the stream (each may be many packets)
+        self.lost_packets = 0        # IQ packets that never arrived, or were dropped here
         self.q: queue.Queue = queue.Queue(maxsize=200)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -265,8 +275,11 @@ class HL2Source:
         self.sock.close()
 
     def _run(self) -> None:
-        parts: list[np.ndarray] = []
-        have, last_seq, sent, t0 = 0, None, 0, time.monotonic()
+        step = 6 * self.nrx + 2
+        per_packet = 2 * (504 // step)
+        raw: list[bytes] = []
+        last_seq, sent, t0 = None, 0, time.monotonic()
+        self.sock.setblocking(False)
         while not self._stop.is_set():
             now = time.monotonic() - t0
             while sent < now * TX_PACKETS_PER_S:
@@ -275,23 +288,27 @@ class HL2Source:
             r, _, _ = select.select([self.sock], [], [], 0.002)
             if not r:
                 continue
-            pkt, _ = self.sock.recvfrom(2048)
-            x = parse_packet(pkt, self.nrx)
-            if x is None:
-                continue
-            seq = struct.unpack("!I", pkt[4:8])[0]
-            if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
-                self.dropped += 1
-            last_seq = seq
-            parts.append(x)
-            have += len(x)
-            if have >= self.block:
-                x = np.concatenate(parts).astype(np.complex64)
-                parts, have = [], 0
+            while True:                                  # every packet waiting, not one per wake-up
                 try:
-                    self.q.put_nowait([x[:, k] for k in range(self.nrx)])
+                    pkt = self.sock.recv(2048)
+                except BlockingIOError:
+                    break
+                if len(pkt) != 1032 or pkt[:4] != b"\xef\xfe\x01\x06":
+                    continue
+                seq = struct.unpack("!I", pkt[4:8])[0]
+                if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
+                    self.lost_packets += (seq - last_seq - 1) & 0xFFFFFFFF
+                    self.dropped += 1
+                last_seq = seq
+                raw.append(pkt)
+            if len(raw) * per_packet >= self.block:
+                x = parse_packets(raw, self.nrx)
+                raw = []
+                try:
+                    self.q.put_nowait([np.ascontiguousarray(x[:, k]) for k in range(self.nrx)])
                 except queue.Full:
                     self.dropped += 1
+                    self.lost_packets += len(x) // per_packet
 
     def __iter__(self) -> Iterator[list[np.ndarray]]:
         while not self._stop.is_set():

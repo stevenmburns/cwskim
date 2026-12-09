@@ -98,7 +98,7 @@ def test_replay_through_the_stand_in_radio(tmp_path):
         src.stop()
         assert not radio.mox_seen
     assert any(m.startswith("receiver 1 at 14074.0 kHz") and m.endswith(": 20") for m in log), log
-    assert src.dropped == 0
+    assert src.dropped == 0 and src.lost_packets == 0
     rx = np.concatenate(got)[:int(1.5 * fs)]
     want = np.concatenate(list(sources.read_iq_wav(paths["20"])[1]))[:len(rx)]
     other = np.concatenate(list(sources.read_iq_wav(paths["40"])[1]))[:len(rx)]
