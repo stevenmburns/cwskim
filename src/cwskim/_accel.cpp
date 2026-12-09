@@ -14,10 +14,12 @@
 
 #include <pybind11/stl.h>
 
+#if defined(__linux__)               // receive_iq needs recvmmsg and ppoll
 #include <errno.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -204,6 +206,7 @@ std::tuple<int, double, double, double> split_log(std::vector<double> v, int fir
     return {best, std::exp(m1b), std::exp(m2b), gmean};
 }
 
+#if defined(__linux__)
 // --- radio --------------------------------------------------------------------
 // HL2Source's receive loop: at 192 ksps with two receivers the radio sends 2,700
 // packets a second, and Python's work per packet took a whole RISC-V core. This
@@ -284,6 +287,8 @@ py::tuple receive_iq(int fd, int nrx, int max_samples, double wait_s, long long 
     return py::make_tuple(out, lost, gaps, last_seq, packets);
 }
 
+#endif  // __linux__
+
 // --- station finder -------------------------------------------------------------
 
 // decoder.percentile_rows: each row's q-th percentile, linear interpolation, the
@@ -362,8 +367,10 @@ PYBIND11_MODULE(_accel, m) {
     m.def("stft_powers", &stft_powers, py::arg("buf"), py::arg("window"), py::arg("hop"), py::arg("count"),
           py::arg("scale"), "Short-time FFT powers, as channelizer.Stft.process computes them.");
     m.def("key_block", &key_block, "CwDecoder._feed's array stage: levels, smoothing, key state and its edges.");
+#if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
+#endif
     m.def("percentile_rows", &percentile_rows, py::arg("a"), py::arg("q"),
           "Each row's q-th percentile (linear interpolation), as decoder.percentile_rows.");
     m.def("ring_push", &ring_push, py::arg("ring"), py::arg("sums"), py::arg("pos"), py::arg("filled"), py::arg("p"),
