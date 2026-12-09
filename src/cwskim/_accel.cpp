@@ -11,6 +11,11 @@
 
 #include <pybind11/stl.h>
 
+#include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <time.h>
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -18,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -241,6 +247,86 @@ std::tuple<int, double, double, double> split_log(std::vector<double> v, int fir
     return {best, std::exp(m1b), std::exp(m2b), gmean};
 }
 
+// --- radio --------------------------------------------------------------------
+// HL2Source's receive loop: at 192 ksps with two receivers the radio sends 2,700
+// packets a second, and Python's work per packet took a whole RISC-V core. This
+// takes every waiting packet with recvmmsg, checks the sequence numbers and
+// unpacks the samples (as sources.parse_packets does), without the GIL.
+
+double now_s() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+}
+
+// Receive whole packets until max_samples would be exceeded or wait_s has passed.
+// last_seq is the last sequence number seen, or -1. Returns (samples (n, nrx)
+// complex64, packets lost, gaps, last_seq, packets received).
+py::tuple receive_iq(int fd, int nrx, int max_samples, double wait_s, long long last_seq) {
+    if (nrx < 1 || nrx > 12) throw std::invalid_argument("1 to 12 receivers");
+    const int step = 6 * nrx + 2, nsamp = 504 / step, per_packet = 2 * nsamp;
+    py::array_t<cf> out({static_cast<py::ssize_t>(std::max(max_samples, 0)), static_cast<py::ssize_t>(nrx)});
+    cf* o = out.mutable_data();
+    long long lost = 0, gaps = 0, packets = 0;
+    int n = 0, err = 0;
+    {
+        py::gil_scoped_release release;
+        constexpr int BATCH = 64;
+        static thread_local std::vector<uint8_t> store(BATCH * 2048);
+        mmsghdr msgs[BATCH];
+        iovec iov[BATCH];
+        const double deadline = now_s() + wait_s;
+        const float s23 = 1.0f / 8388608.0f;
+        while (n + per_packet <= max_samples) {
+            const int want = std::min(BATCH, (max_samples - n) / per_packet);
+            for (int i = 0; i < want; ++i) {
+                iov[i] = {store.data() + i * 2048, 2048};
+                msgs[i] = {};
+                msgs[i].msg_hdr.msg_iov = &iov[i];
+                msgs[i].msg_hdr.msg_iovlen = 1;
+            }
+            const int got = recvmmsg(fd, msgs, want, MSG_DONTWAIT, nullptr);
+            if (got < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { err = errno; break; }
+                const double left = deadline - now_s();
+                if (left <= 0) break;
+                pollfd pfd{fd, POLLIN, 0};
+                timespec ts{static_cast<time_t>(left), static_cast<long>((left - std::floor(left)) * 1e9)};
+                ppoll(&pfd, 1, &ts, nullptr);
+                continue;
+            }
+            for (int i = 0; i < got; ++i) {
+                const uint8_t* p = store.data() + i * 2048;
+                if (msgs[i].msg_len != 1032 || p[0] != 0xEF || p[1] != 0xFE || p[2] != 0x01 || p[3] != 0x06) continue;
+                const uint32_t seq = (uint32_t(p[4]) << 24) | (uint32_t(p[5]) << 16) | (uint32_t(p[6]) << 8) | p[7];
+                if (last_seq >= 0 && seq != ((static_cast<uint32_t>(last_seq) + 1) & 0xFFFFFFFFu)) {
+                    lost += (seq - static_cast<uint32_t>(last_seq) - 1) & 0xFFFFFFFFu;
+                    ++gaps;
+                }
+                last_seq = seq;
+                ++packets;
+                for (int f = 0; f < 2; ++f) {
+                    const uint8_t* fr = p + 8 + 512 * f;
+                    if (fr[0] != 0x7F || fr[1] != 0x7F || fr[2] != 0x7F) continue;
+                    for (int k = 0; k < nsamp; ++k, ++n) {
+                        const uint8_t* b = fr + 8 + k * step;
+                        for (int r = 0; r < nrx; ++r, b += 6) {
+                            int32_t vi = (int32_t(b[0]) << 16) | (int32_t(b[1]) << 8) | b[2];
+                            int32_t vq = (int32_t(b[3]) << 16) | (int32_t(b[4]) << 8) | b[5];
+                            vi = (vi ^ 0x800000) - 0x800000;
+                            vq = (vq ^ 0x800000) - 0x800000;
+                            o[static_cast<size_t>(n) * nrx + r] = cf(static_cast<float>(vi) * s23, -(static_cast<float>(vq) * s23));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (err) throw std::system_error(err, std::generic_category(), "recvmmsg");
+    out.resize({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(nrx)});
+    return py::make_tuple(out, lost, gaps, last_seq, packets);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_accel, m) {
@@ -248,6 +334,8 @@ PYBIND11_MODULE(_accel, m) {
     m.def("stft_powers", &stft_powers, py::arg("buf"), py::arg("window"), py::arg("hop"), py::arg("count"),
           py::arg("scale"), "Short-time FFT powers, as channelizer.Stft.process computes them.");
     m.def("key_block", &key_block, "CwDecoder._feed's array stage: levels, smoothing, key state and its edges.");
+    m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
+          py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
     m.def("split_log", &split_log, py::arg("values"), py::arg("first") = 1, py::arg("last") = 0,
           "Two-group split of log values (decoder.otsu): (split, short, long, geometric mean).");
 }
