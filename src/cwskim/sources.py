@@ -282,7 +282,7 @@ class HL2Source:
         raw: list[bytes] = []
         last_seq, sent, t0 = None, 0, time.monotonic()
         self.sock.setblocking(False)
-        if accel is not None:
+        if accel is not None and hasattr(accel, "receive_iq"):     # Linux only (recvmmsg)
             return self._run_accel(per_packet)
         while not self._stop.is_set():
             now = time.monotonic() - t0
