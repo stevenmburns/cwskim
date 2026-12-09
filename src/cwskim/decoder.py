@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import collections
 import copy
+import math
 
 import numpy as np
 
 from . import morse
+from .accel import accel
 
 RAYLEIGH_MEAN = 0.8862          # mean amplitude of complex noise with unit rms
 SMOOTH_DITS = 0.75              # envelope moving average, in dits
@@ -145,14 +147,48 @@ class CwDecoder:
 
     def _feed(self, amp: np.ndarray, noise_rms: float) -> str:
         out: list[str] = []
-        self.hist = np.concatenate([self.hist, amp])[-self.hist_len:]
         self.noise = RAYLEIGH_MEAN * noise_rms
+        span = max(1, int(round(SMOOTH_DITS * self.dit)))
+        w = max(2, int(round(LOCAL_DITS * self.dit)))
+        if accel is not None:
+            (self.hist, self.sig, self.valid, self.tail, self.sm_wait, self.sm_hist, n, edges,
+             last_one) = accel.key_block(self.hist, amp, self.hist_len, self.tail, self.sm_wait, self.sm_hist,
+                                         span, w, self.noise, self.min_snr, self.state, FLOOR, FLOOR_NOISE)
+        else:
+            n, edges, last_one = self._key_states(amp, span, w)
+
+        # Runs: where the state changes, a run ends.
+        pos = 0
+        for e in edges:                      # e: index of the first frame of the new state
+            self.run += e - pos
+            out.extend(self._finish_run(self.state, self.run))
+            self.state = 1 - self.state
+            self.run = 0
+            pos = e
+        self.run += n - pos
+        self.frame += n
+        if last_one >= 0:
+            self.last_mark = self.frame - (n - 1 - last_one)
+
+        # A long open gap ends the character and then the word without waiting for the next mark.
+        if self.state == 0 and not self.flushed and self.run > max(5.0, self.word_dits) * self.dit:
+            out.extend(self._drain(force=True))
+            out.append(self._end_char())
+            out.append(" ")
+            self.flushed = True
+        return "".join(out)
+
+    def _key_states(self, amp: np.ndarray, span: int, w: int) -> tuple[int, list[int], int]:
+        """The array stage of _feed in NumPy (the reference for accel.key_block): the
+        levels, the key state of the frames decided now, and where it changes.
+        Returns (frames decided, indexes where the state changes, index of the last
+        key-down frame or -1)."""
+        self.hist = np.concatenate([self.hist, amp])[-self.hist_len:]
         long_sig = float(percentile_rows(self.hist[None, :], 95)[0]) if len(self.hist) else 0.0
         self.valid = long_sig > self.min_snr * self.noise
         self.sig = long_sig
 
         # Smooth over about a quarter of a dit, carrying samples across blocks.
-        span = max(1, int(round(SMOOTH_DITS * self.dit)))
         x = np.concatenate([self.tail, amp])
         need = span - 1
         if len(self.tail) < need:
@@ -170,7 +206,6 @@ class CwDecoder:
         # An element's smoothed edge rises over `span` frames, so the decision for a
         # frame waits that long: the key-down level then includes the top of the
         # element being keyed, and it keys halfway up its own edge, not at the floor.
-        w = max(2, int(round(LOCAL_DITS * self.dit)))
         buf = np.concatenate([self.sm_wait, sm])
         n = max(0, len(buf) - span)              # frames decided now
         past = self.sm_hist[-(w - 1):]
@@ -188,28 +223,9 @@ class CwDecoder:
         else:
             code = np.zeros(len(sm), dtype=int)
         state = self._hold(code, self.state)
-
-        # Runs: where the state changes, a run ends.
         edges = np.flatnonzero(np.diff(np.concatenate([[self.state], state])))
-        pos = 0
-        for e in edges:                      # e: index of the first frame of the new state
-            self.run += e - pos
-            out.extend(self._finish_run(self.state, self.run))
-            self.state = 1 - self.state
-            self.run = 0
-            pos = e
-        self.run += len(state) - pos
-        self.frame += len(sm)
-        if np.any(state):
-            self.last_mark = self.frame - (len(state) - 1 - int(np.flatnonzero(state)[-1]))
-
-        # A long open gap ends the character and then the word without waiting for the next mark.
-        if self.state == 0 and not self.flushed and self.run > max(5.0, self.word_dits) * self.dit:
-            out.extend(self._drain(force=True))
-            out.append(self._end_char())
-            out.append(" ")
-            self.flushed = True
-        return "".join(out)
+        ones = np.flatnonzero(state)
+        return len(state), edges.tolist(), int(ones[-1]) if len(ones) else -1
 
     # --- helpers ---------------------------------------------------------
     @staticmethod
@@ -272,15 +288,13 @@ class CwDecoder:
         g = [x for x in self.gaps if x < 25]      # not the pauses between overs
         if len(g) < 8:
             return
-        d = np.log(np.sort(np.asarray(g)))
-        split, a, b = otsu(d, 2, 1)              # at least two gaps in each group
+        split, char, word, _ = split_log(g, 2, 1)   # at least two gaps in each group
         if not split:
             return
-        char, word = np.exp(a), np.exp(b)
         if word / char >= 1.8:
-            target = float(np.clip(min(np.sqrt(char * word), 1.75 * char), 4.0, 14.0))
+            target = _clip(min(math.sqrt(char * word), 1.75 * char), 4.0, 14.0)
         elif char > 5.5:                          # one group, all stretched: letters spaced out
-            target = float(np.clip(1.6 * char, 5.0, 14.0))
+            target = _clip(1.6 * char, 5.0, 14.0)
         else:
             target = 5.0
         self.word_dits = 0.7 * self.word_dits + 0.3 * target
@@ -295,17 +309,14 @@ class CwDecoder:
     def _update_speed(self) -> None:
         if len(self.marks) < 4:
             return
-        d = np.log(np.sort(np.asarray(self.marks)))
-        split, a, b = otsu(d)                # the split with most variance between groups
-        short, long_ = np.exp(a), np.exp(b)
+        split, short, long_, m = split_log(self.marks)   # the split with most variance between groups
         if 2.0 <= long_ / short <= 4.5:
-            n1, n2 = split, len(d) - split
+            n1, n2 = split, len(self.marks) - split
             est = (short * n1 + long_ / 3 * n2) / (n1 + n2)
-        else:                                 # one group only: dits or dahs?
-            m = np.exp(d.mean())
+        else:                                 # one group only: dits or dahs? (m: their geometric mean)
             est = m if m < 2 * self.dit else m / 3
         lo, hi = self.fr * 1.2 / 55, self.fr * 1.2 / 8
-        self.dit = 0.7 * self.dit + 0.3 * float(np.clip(est, lo, hi))
+        self.dit = 0.7 * self.dit + 0.3 * _clip(float(est), lo, hi)
 
 
 def _two_group_dit(marks: list[float]) -> float | None:
@@ -313,13 +324,26 @@ def _two_group_dit(marks: list[float]) -> float | None:
     (Otsu on log length, dahs 2 to 4.5 times dits); None if they don't."""
     if len(marks) < 4:
         return None
-    d = np.log(np.sort(np.asarray(marks, dtype=float)))
-    split, a, b = otsu(d)
-    short, long_ = np.exp(a), np.exp(b)
+    split, short, long_, _ = split_log(marks)
     if not 2.0 <= long_ / short <= 4.5:
         return None
-    n1, n2 = split, len(d) - split
+    n1, n2 = split, len(marks) - split
     return float((short * n1 + long_ / 3 * n2) / (n1 + n2))
+
+
+def _clip(x: float, lo: float, hi: float) -> float:
+    return min(max(x, lo), hi)
+
+
+def split_log(values, first: int = 1, last: int = 0) -> tuple[int, float, float, float]:
+    """Split positive values into two groups by length ratio: Otsu on their sorted
+    logs, trying splits first..len-1-last. Returns (split, geometric mean of the
+    lower group, of the upper group, of all); split is 0 if there was none to try."""
+    if accel is not None:
+        return accel.split_log(list(values), first, last)
+    d = np.log(np.sort(np.asarray(values, dtype=float)))
+    split, a, b = otsu(d, first, last)
+    return split, float(np.exp(a)), float(np.exp(b)), float(np.exp(d.mean())) if len(d) else 0.0
 
 
 def otsu(d: np.ndarray, first: int = 1, last: int = 0) -> tuple[int, float, float]:

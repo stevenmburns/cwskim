@@ -9,12 +9,16 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include <pybind11/stl.h>
+
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace py = pybind11;
@@ -123,10 +127,127 @@ py::array_t<float> stft_powers(py::array_t<cf, py::array::c_style | py::array::f
     return out;
 }
 
+// --- decoder --------------------------------------------------------------------
+// CwDecoder._feed's array stage, as its NumPy path does it, in float32 where that
+// does: the six-second level, smoothing, the key-down level, thresholds with
+// hysteresis, and where the key state changes. The decoder's state machine (runs,
+// glitches, speed, symbols) stays in Python; it gets the edges.
+
+using farr = py::array_t<float, py::array::c_style | py::array::forcecast>;
+
+std::vector<float> vec(const farr& a) { return std::vector<float>(a.data(), a.data() + a.size()); }
+
+py::array_t<float> arr(const float* p, size_t n) {
+    py::array_t<float> a(static_cast<py::ssize_t>(n));
+    std::copy(p, p + n, a.mutable_data());
+    return a;
+}
+
+// percentile_rows(a[None], q)[0]: linear interpolation between the two order statistics.
+float percentile(std::vector<float> v, double q) {
+    const size_t n = v.size();
+    if (!n) return 0.0f;
+    const double pos = q / 100 * static_cast<double>(n - 1);
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = std::min(lo + 1, n - 1);
+    std::nth_element(v.begin(), v.begin() + lo, v.end());
+    const float a = v[lo];
+    const float b = hi == lo ? a : *std::min_element(v.begin() + lo + 1, v.end());
+    return a + static_cast<float>(pos - lo) * (b - a);
+}
+
+py::tuple key_block(const farr& hist_in, const farr& amp_in, int hist_len, const farr& tail_in,
+                    const farr& wait_in, const farr& smh_in, int span, int w, double noise, double min_snr,
+                    int start, double floor_frac, double floor_noise) {
+    std::vector<float> amp = vec(amp_in), hist = vec(hist_in), tail = vec(tail_in);
+    std::vector<float> wait = vec(wait_in), smh = vec(smh_in);
+    const size_t na = amp.size();
+    // the last six seconds and their 95th percentile
+    hist.insert(hist.end(), amp.begin(), amp.end());
+    if (hist.size() > static_cast<size_t>(hist_len)) hist.erase(hist.begin(), hist.end() - hist_len);
+    const double long_sig = hist.empty() ? 0.0 : static_cast<double>(percentile(hist, 95));
+    const bool valid = long_sig > min_snr * noise;
+    // moving average over span frames, carrying the tail across blocks
+    std::vector<float> x(tail);
+    x.insert(x.end(), amp.begin(), amp.end());
+    const size_t need = static_cast<size_t>(span - 1);
+    if (tail.size() < need) x.insert(x.begin(), need - tail.size(), x.empty() ? 0.0f : x[0]);
+    std::vector<float> sm(na);
+    const float k = 1.0f / static_cast<float>(span);
+    for (size_t j = 0; j < na; ++j) {
+        const size_t s0 = x.size() - na + j + 1 - span;
+        float acc = 0.0f;
+        for (int i = 0; i < span; ++i) acc += x[s0 + i] * k;
+        sm[j] = acc;
+    }
+    std::vector<float> new_tail(x.end() - std::min<size_t>(16, x.size()), x.end());
+    // frames decided now, and their key-down level: the largest over w + span frames
+    std::vector<float> buf(wait);
+    buf.insert(buf.end(), sm.begin(), sm.end());
+    const size_t n = buf.size() > static_cast<size_t>(span) ? buf.size() - span : 0;
+    std::vector<float> z;
+    const size_t np_ = std::min<size_t>(w - 1, smh.size());
+    z.assign(static_cast<size_t>(w - 1) - np_, buf.empty() ? 0.0f : buf[0]);
+    z.insert(z.end(), smh.end() - np_, smh.end());
+    z.insert(z.end(), buf.begin(), buf.end());
+    const double fl = std::max({floor_frac * long_sig, std::min(0.45 * long_sig, floor_noise * noise), 3.2 * noise});
+    const float floor_f = static_cast<float>(fl), nf = static_cast<float>(noise);
+    std::vector<int8_t> state(n);
+    int8_t cur = static_cast<int8_t>(start);
+    for (size_t i = 0; i < n; ++i) {
+        float local = *std::max_element(z.begin() + i, z.begin() + i + w + span);
+        local = std::max(local, floor_f);
+        if (valid) {
+            const float hi = nf + 0.55f * (local - nf), lo = nf + 0.40f * (local - nf);
+            if (buf[i] > hi) cur = 1;
+            else if (buf[i] < lo) cur = 0;
+        } else {
+            cur = 0;
+        }
+        state[i] = cur;
+    }
+    smh.insert(smh.end(), buf.begin(), buf.begin() + n);
+    if (smh.size() > 400) smh.erase(smh.begin(), smh.end() - 400);
+    std::vector<int> edges;
+    int prev = start, last_one = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (state[i] != prev) edges.push_back(static_cast<int>(i));
+        prev = state[i];
+        if (state[i]) last_one = static_cast<int>(i);
+    }
+    return py::make_tuple(arr(hist.data(), hist.size()), long_sig, valid, arr(new_tail.data(), new_tail.size()),
+                          arr(buf.data() + n, buf.size() - n), arr(smh.data(), smh.size()), static_cast<int>(n),
+                          edges, last_one);
+}
+
+// The decoder's two-group split of marks or gaps: sort, take logs, and split where the
+// variance between the groups is largest (decoder.otsu), trying splits first..n-1-last.
+// Returns (split, exp(mean below), exp(mean above), exp(mean of all)); split 0 if none.
+std::tuple<int, double, double, double> split_log(std::vector<double> v, int first, int last) {
+    const int n = static_cast<int>(v.size());
+    std::sort(v.begin(), v.end());
+    std::vector<double> c(n);
+    double acc = 0.0;
+    for (int i = 0; i < n; ++i) c[i] = acc += std::log(v[i]);
+    const double gmean = n ? std::exp(acc / n) : 0.0;
+    int best = 0;
+    double bv = -1.0, m1b = 0.0, m2b = 0.0;
+    for (int i = first; i < n - last; ++i) {
+        const double m1 = c[i - 1] / i, m2 = (c[n - 1] - c[i - 1]) / (n - i);
+        const double val = static_cast<double>(i) * (n - i) * (m1 - m2) * (m1 - m2);
+        if (val > bv) { bv = val; best = i; m1b = m1; m2b = m2; }
+    }
+    if (!best) return {0, 1.0, 1.0, gmean};
+    return {best, std::exp(m1b), std::exp(m2b), gmean};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_accel, m) {
     m.doc() = "C++ for cwskim's costliest stages (optional; NumPy is the fallback)";
     m.def("stft_powers", &stft_powers, py::arg("buf"), py::arg("window"), py::arg("hop"), py::arg("count"),
           py::arg("scale"), "Short-time FFT powers, as channelizer.Stft.process computes them.");
+    m.def("key_block", &key_block, "CwDecoder._feed's array stage: levels, smoothing, key state and its edges.");
+    m.def("split_log", &split_log, py::arg("values"), py::arg("first") = 1, py::arg("last") = 0,
+          "Two-group split of log values (decoder.otsu): (split, short, long, geometric mean).");
 }
