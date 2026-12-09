@@ -640,3 +640,13 @@ def test_k_right_after_de_starts_the_call():
     t.add_text("CQ CQ DE K M 0V K D 0V K ", 400.0)
     assert "M0V" not in [c for c, _ in t.cq_copies]
     assert t.seen.get("M0V") == [100.0]
+
+
+def test_hl2_center_overrides():
+    from cwskim.cli import BAND_CENTERS, _band_centers
+    c = _band_centers(["40", "20"], ["20=14060"])
+    assert c == {"40": BAND_CENTERS["40"], "20": 14.060e6}
+    with pytest.raises(SystemExit):
+        _band_centers(["40"], ["20=14060"])          # not one of the bands
+    with pytest.raises(SystemExit):
+        _band_centers(["20"], ["20:14060"])          # not BAND=kHz

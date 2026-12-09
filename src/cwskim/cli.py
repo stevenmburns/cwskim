@@ -302,11 +302,26 @@ def cmd_bench(a: argparse.Namespace) -> None:
     bench.run(fs=a.rate, seconds=a.seconds, stations=a.stations, bands=a.bands, block_s=a.block, seed=a.seed)
 
 
+def _band_centers(bands: list[str], overrides: list[str]) -> dict[str, float]:
+    """Each band's receiver centre: BAND_CENTERS, or --center BAND=kHz for that band."""
+    centers = {b: BAND_CENTERS[b] for b in bands}
+    for o in overrides or []:
+        band, _, khz = o.partition("=")
+        if band not in centers:
+            sys.exit(f"--center {o}: band {band} is not in --bands")
+        try:
+            centers[band] = float(khz) * 1e3
+        except ValueError:
+            sys.exit(f"--center {o}: give BAND=kHz, such as 20=14060")
+    return centers
+
+
 def cmd_hl2(a: argparse.Namespace) -> None:
     bands = [b.strip() for b in a.bands.split(",")]
     bad = [b for b in bands if b not in BAND_CENTERS]
     if bad:
         sys.exit(f"unknown band {bad}; choose from {', '.join(BAND_CENTERS)}")
+    centers = _band_centers(bands, a.center)
     radios = sources.discover(ip=a.ip)
     if not radios:
         sys.exit("No Hermes-Lite 2 answered. Use --ip if it is on another subnet.")
@@ -318,10 +333,10 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     print(f"HL2 {r['ip']} gateware {r['gateware']}, {r['receivers']} receivers; bands {', '.join(bands)} m")
     a._telnet_server = server = _server(a)
     from .parallel import BandConfig, ParallelSkimmer
-    configs = [BandConfig(f"{b} m", float(a.rate), BAND_CENTERS[b], all_calls=a.all_calls, exclude=_exclude(a),
+    configs = [BandConfig(f"{b} m", float(a.rate), centers[b], all_calls=a.all_calls, exclude=_exclude(a),
                           rows=bool(a.web)) for b in bands]
     for b in bands:
-        _say_excluded(a, BAND_CENTERS[b], a.rate)
+        _say_excluded(a, centers[b], a.rate)
     view = None
     if a.web:
         from .web import WebView
@@ -331,13 +346,13 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     par = ParallelSkimmer(configs, on_spot=_printer(a.call, server, view),
                           on_row=view.row if view else None, on_channels=view.channels if view else None,
                           block_s=a.block)
-    src = sources.HL2Source(r["ip"], [BAND_CENTERS[b] for b in bands], a.rate, a.lna, block_s=a.block)
+    src = sources.HL2Source(r["ip"], [centers[b] for b in bands], a.rate, a.lna, block_s=a.block)
     recorders = []
     if a.record:
         os.makedirs(a.record, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
         for b in bands:
-            path = os.path.join(a.record, f"hl2_{b}m_{int(BAND_CENTERS[b])}Hz_{a.rate // 1000}k_{stamp}.wav")
+            path = os.path.join(a.record, f"hl2_{b}m_{int(centers[b])}Hz_{a.rate // 1000}k_{stamp}.wav")
             recorders.append(sources.IqRecorder(path, a.rate))
             print(f"recording {path}")
     src.start()
@@ -394,9 +409,16 @@ def cmd_replay(a: argparse.Namespace) -> None:
     radio = FakeHL2(feeds, bind=a.bind, port=a.port, receivers=a.receivers,
                     log=lambda msg: print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True))
     rates = sorted({int(f.fs) for f in feeds})
-    bands = ",".join(b for b, c in BAND_CENTERS.items() if any(abs(f.center_hz - c) <= 1 for f in feeds))
+    bands, centers = [], []
+    for f in feeds:
+        m = re.match(r"hl2_(\d+)m_", f.name)
+        if m and m.group(1) in BAND_CENTERS and m.group(1) not in bands:
+            bands.append(m.group(1))
+            if abs(f.center_hz - BAND_CENTERS[m.group(1)]) > 1:
+                centers.append(f" --center {m.group(1)}={f.center_hz / 1e3:g}")
     print(f"a stand-in Hermes-Lite 2 on {a.bind}:{a.port}, {radio.receivers} receivers. On the other computer:\n"
-          f"  cwskim hl2 --ip <this computer> --rate {rates[0]}" + (f" --bands {bands}" if bands else ""), flush=True)
+          f"  cwskim hl2 --ip <this computer> --rate {rates[0]}" + (f" --bands {','.join(bands)}" if bands else "")
+          + "".join(centers), flush=True)
     try:
         radio.serve_forever()
     except KeyboardInterrupt:
@@ -500,6 +522,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--ip", default=None, help="the radio's address; give it for a link-local (169.254.x.x) radio, "
                    "since a plain broadcast may leave on another interface")
     p.add_argument("--record", default="", help="also save each band's IQ to a WAV in this folder")
+    p.add_argument("--center", action="append", default=[], metavar="BAND=kHz",
+                   help="tune a band's receiver here instead of its usual centre, such as 20=14060 "
+                        "(to replay a recording made there); repeat for several bands")
     p.add_argument("--rate", type=int, default=192000, choices=sorted(sources.RATE_CODES))
     p.add_argument("--lna", type=int, default=20, help="LNA gain, -12 to 48 dB")
     p.add_argument("--text", type=float, default=0, help="print decoded text every this many seconds")
