@@ -538,6 +538,40 @@ private:
     std::vector<std::string> held_;                     // text decoded since then, not yet released
 };
 
+// sources.read_iq_wav's conversion of a block of two-channel PCM (16, 24 or 32 bits, little-endian) to IQ, in one
+// pass: on the board NumPy's several passes over 24-bit samples cost a third of skimming a recording. The same
+// values: each integer to float32, then times a power of two (exact).
+py::array_t<std::complex<float>> pcm_to_iq(py::buffer raw, int width, bool swap_iq)
+{
+    const py::buffer_info b = raw.request();
+    if (width != 2 && width != 3 && width != 4) throw std::invalid_argument("width must be 2, 3 or 4 bytes");
+    const size_t bytes = static_cast<size_t>(b.size * b.itemsize), frame = static_cast<size_t>(2 * width);
+    const size_t n = bytes / frame;
+    const uint8_t* src = static_cast<const uint8_t*>(b.ptr);
+    py::array_t<std::complex<float>> out(static_cast<py::ssize_t>(n));
+    std::complex<float>* o = out.mutable_data();
+    {
+        py::gil_scoped_release release;
+        const int a = swap_iq ? 1 : 0, c = 1 - a;    // which channel is I
+        auto get = [&](const uint8_t* q) -> float {
+            if (width == 2) return static_cast<float>(static_cast<int16_t>(q[0] | q[1] << 8)) * (1.0f / 32768);
+            if (width == 3) {
+                int32_t v = q[0] | q[1] << 8 | q[2] << 16;
+                if (v & 0x800000) v -= 0x1000000;
+                return static_cast<float>(v) * (1.0f / 8388608);
+            }
+            const int32_t v = static_cast<int32_t>(static_cast<uint32_t>(q[0]) | static_cast<uint32_t>(q[1]) << 8 |
+                                                   static_cast<uint32_t>(q[2]) << 16 | static_cast<uint32_t>(q[3]) << 24);
+            return static_cast<float>(v) * (1.0f / 2147483648.0f);
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* f = src + i * frame;
+            o[i] = {get(f + a * width), get(f + c * width)};
+        }
+    }
+    return out;
+}
+
 // The decoder's two-group split of marks or gaps: sort, take logs, and split where the
 // variance between the groups is largest (decoder.otsu), trying splits first..n-1-last.
 // Returns (split, exp(mean below), exp(mean above), exp(mean of all)); split 0 if none.
@@ -1120,6 +1154,8 @@ PYBIND11_MODULE(_accel, m) {
         .def("step", &KeyState::step, py::arg("amp"), py::arg("span"), py::arg("w"), py::arg("noise"),
              py::arg("min_snr"), py::arg("start"), py::arg("floor_frac"), py::arg("floor_noise"))
         .def("clone", &KeyState::clone);
+    m.def("pcm_to_iq", &pcm_to_iq, py::arg("raw"), py::arg("width"), py::arg("swap_iq"),
+          "A block of two-channel PCM to complex64 IQ, as sources.read_iq_wav converts it.");
     m.def("set_morse", &set_morse, py::arg("table"), py::arg("unknown"), "The Morse table CwCore decodes with.");
     py::class_<CwCore>(m, "CwCore", "decoder.CwDecoder in C++ (decoder.py makes one when it can)")
         .def(py::init([](double frame_rate, double dit, double min_snr, int hist_len, double rayleigh_mean,
