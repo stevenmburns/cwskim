@@ -322,7 +322,8 @@ class CallTracker:
             out = []
             for j in range(i + 2, min(len(run), i + 6) + 1):
                 joined = "".join(r[0] for r in run[i:j])
-                if len(joined) <= 7 and is_joined_call(joined):
+                if len(joined) <= 7 and is_joined_call(joined) \
+                        and not (j == i + 2 and self._stray(run[i][0], run[i + 1][0], run[j][0] if j < len(run) else "", now)):
                     out.append((j, joined))
             return out
 
@@ -388,6 +389,23 @@ class CallTracker:
     def flush(self, now: float) -> list[tuple[str, str]]:
         self._end_run(now)
         return self.due(now, flush=True)
+
+    def _stray(self, a: str, b: str, after: str, now: float) -> bool:
+        """Is a + b a call copied here with a stray letter beside it? A short call is a
+        fragment too, so "N4ZZ E" and "T N8KH" (the T of CWT or TEST) would join into
+        N4ZZE and TN8KH. The stray letter is an E or a T, the commonest noise, or any
+        letter starting a split or misread CQ ("N8KH N Q"). And only when the call has
+        been copied on this channel at least as often as the join, so "K1R M" is still
+        K1RM. (The cost: a call ending in E or T, sent with a gap before that letter,
+        is taken for the shorter call if that is a call shape: "K1R E" for K1RE.)"""
+        if len(b) == 1:
+            letter, call, trailing = b, a, True
+        elif len(a) == 1:
+            letter, call, trailing = a, b, False
+        else:
+            return False
+        noise = letter in ("E", "T") or (trailing and after.startswith("Q"))
+        return noise and is_call(call) and self._count(call, now) >= max(1, self._count(a + b, now))
 
     def _count(self, c: str, now: float) -> int:
         return len([x for x in self.seen[c] if now - x < self.window_s])
