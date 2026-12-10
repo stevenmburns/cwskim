@@ -607,72 +607,106 @@ double now_s() {
     return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
 }
 
-// Receive whole packets until max_samples would be exceeded or wait_s has passed.
-// last_seq is the last sequence number seen, or -1. Returns (samples (n, nrx)
-// complex64, packets lost, gaps, last_seq, packets received).
-py::tuple receive_iq(int fd, int nrx, int max_samples, double wait_s, long long last_seq) {
-    if (nrx < 1 || nrx > 12) throw std::invalid_argument("1 to 12 receivers");
-    const int step = 6 * nrx + 2, nsamp = 504 / step, per_packet = 2 * nsamp;
-    py::array_t<cf> out({static_cast<py::ssize_t>(std::max(max_samples, 0)), static_cast<py::ssize_t>(nrx)});
-    cf* o = out.mutable_data();
+// The receive loop of receive_iq and receive_iq_into, without the GIL: takes whole packets until another would not fit
+// (max_samples) or wait_s has passed, and hands sample n of receiver r to put(n, r, value). Returns the samples taken.
+struct Received {
     long long lost = 0, gaps = 0, packets = 0;
     int n = 0, err = 0;
-    {
-        py::gil_scoped_release release;
-        constexpr int BATCH = 64;
-        static thread_local std::vector<uint8_t> store(BATCH * 2048);
-        mmsghdr msgs[BATCH];
-        iovec iov[BATCH];
-        const double deadline = now_s() + wait_s;
-        const float s23 = 1.0f / 8388608.0f;
-        while (n + per_packet <= max_samples) {
-            const int want = std::min(BATCH, (max_samples - n) / per_packet);
-            for (int i = 0; i < want; ++i) {
-                iov[i] = {store.data() + i * 2048, 2048};
-                msgs[i] = {};
-                msgs[i].msg_hdr.msg_iov = &iov[i];
-                msgs[i].msg_hdr.msg_iovlen = 1;
+};
+template <class Put>
+void receive_loop(int fd, int nrx, int max_samples, double wait_s, long long& last_seq, Received& got, Put put)
+{
+    const int step = 6 * nrx + 2, nsamp = 504 / step, per_packet = 2 * nsamp;
+    constexpr int BATCH = 64;
+    static thread_local std::vector<uint8_t> store(BATCH * 2048);
+    mmsghdr msgs[BATCH];
+    iovec iov[BATCH];
+    const double deadline = now_s() + wait_s;
+    const float s23 = 1.0f / 8388608.0f;
+    int& n = got.n;
+    while (n + per_packet <= max_samples) {
+        const int want = std::min(BATCH, (max_samples - n) / per_packet);
+        for (int i = 0; i < want; ++i) {
+            iov[i] = {store.data() + i * 2048, 2048};
+            msgs[i] = {};
+            msgs[i].msg_hdr.msg_iov = &iov[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        const int k = recvmmsg(fd, msgs, want, MSG_DONTWAIT, nullptr);
+        if (k < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { got.err = errno; break; }
+            const double left = deadline - now_s();
+            if (left <= 0) break;
+            // Sleep rather than wait for the next packet: woken by each one, the thread took them one at a time, and
+            // at five receivers (6,400 packets a second) the wake-ups cost a board's core more than the packets. In a
+            // millisecond several arrive, and one recvmmsg takes them all; the socket's buffer holds far more.
+            const double nap = std::min(left, 0.001);
+            timespec ts{0, static_cast<long>(nap * 1e9)};
+            nanosleep(&ts, nullptr);
+            continue;
+        }
+        for (int i = 0; i < k; ++i) {
+            const uint8_t* p = store.data() + i * 2048;
+            if (msgs[i].msg_len != 1032 || p[0] != 0xEF || p[1] != 0xFE || p[2] != 0x01 || p[3] != 0x06) continue;
+            const uint32_t seq = (uint32_t(p[4]) << 24) | (uint32_t(p[5]) << 16) | (uint32_t(p[6]) << 8) | p[7];
+            if (last_seq >= 0 && seq != ((static_cast<uint32_t>(last_seq) + 1) & 0xFFFFFFFFu)) {
+                got.lost += (seq - static_cast<uint32_t>(last_seq) - 1) & 0xFFFFFFFFu;
+                ++got.gaps;
             }
-            const int got = recvmmsg(fd, msgs, want, MSG_DONTWAIT, nullptr);
-            if (got < 0) {
-                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { err = errno; break; }
-                const double left = deadline - now_s();
-                if (left <= 0) break;
-                pollfd pfd{fd, POLLIN, 0};
-                timespec ts{static_cast<time_t>(left), static_cast<long>((left - std::floor(left)) * 1e9)};
-                ppoll(&pfd, 1, &ts, nullptr);
-                continue;
-            }
-            for (int i = 0; i < got; ++i) {
-                const uint8_t* p = store.data() + i * 2048;
-                if (msgs[i].msg_len != 1032 || p[0] != 0xEF || p[1] != 0xFE || p[2] != 0x01 || p[3] != 0x06) continue;
-                const uint32_t seq = (uint32_t(p[4]) << 24) | (uint32_t(p[5]) << 16) | (uint32_t(p[6]) << 8) | p[7];
-                if (last_seq >= 0 && seq != ((static_cast<uint32_t>(last_seq) + 1) & 0xFFFFFFFFu)) {
-                    lost += (seq - static_cast<uint32_t>(last_seq) - 1) & 0xFFFFFFFFu;
-                    ++gaps;
-                }
-                last_seq = seq;
-                ++packets;
-                for (int f = 0; f < 2; ++f) {
-                    const uint8_t* fr = p + 8 + 512 * f;
-                    if (fr[0] != 0x7F || fr[1] != 0x7F || fr[2] != 0x7F) continue;
-                    for (int k = 0; k < nsamp; ++k, ++n) {
-                        const uint8_t* b = fr + 8 + k * step;
-                        for (int r = 0; r < nrx; ++r, b += 6) {
-                            int32_t vi = (int32_t(b[0]) << 16) | (int32_t(b[1]) << 8) | b[2];
-                            int32_t vq = (int32_t(b[3]) << 16) | (int32_t(b[4]) << 8) | b[5];
-                            vi = (vi ^ 0x800000) - 0x800000;
-                            vq = (vq ^ 0x800000) - 0x800000;
-                            o[static_cast<size_t>(n) * nrx + r] = cf(static_cast<float>(vi) * s23, -(static_cast<float>(vq) * s23));
-                        }
+            last_seq = seq;
+            ++got.packets;
+            for (int f = 0; f < 2; ++f) {
+                const uint8_t* fr = p + 8 + 512 * f;
+                if (fr[0] != 0x7F || fr[1] != 0x7F || fr[2] != 0x7F) continue;
+                for (int j = 0; j < nsamp; ++j, ++n) {
+                    const uint8_t* b = fr + 8 + j * step;
+                    for (int r = 0; r < nrx; ++r, b += 6) {
+                        int32_t vi = (int32_t(b[0]) << 16) | (int32_t(b[1]) << 8) | b[2];
+                        int32_t vq = (int32_t(b[3]) << 16) | (int32_t(b[4]) << 8) | b[5];
+                        vi = (vi ^ 0x800000) - 0x800000;
+                        vq = (vq ^ 0x800000) - 0x800000;
+                        put(n, r, cf(static_cast<float>(vi) * s23, -(static_cast<float>(vq) * s23)));
                     }
                 }
             }
         }
     }
-    if (err) throw std::system_error(err, std::generic_category(), "recvmmsg");
-    out.resize({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(nrx)});
-    return py::make_tuple(out, lost, gaps, last_seq, packets);
+}
+
+// Receive whole packets until max_samples would be exceeded or wait_s has passed.
+// last_seq is the last sequence number seen, or -1. Returns (samples (n, nrx)
+// complex64, packets lost, gaps, last_seq, packets received).
+py::tuple receive_iq(int fd, int nrx, int max_samples, double wait_s, long long last_seq) {
+    if (nrx < 1 || nrx > 12) throw std::invalid_argument("1 to 12 receivers");
+    py::array_t<cf> out({static_cast<py::ssize_t>(std::max(max_samples, 0)), static_cast<py::ssize_t>(nrx)});
+    cf* o = out.mutable_data();
+    Received got;
+    {
+        py::gil_scoped_release release;
+        receive_loop(fd, nrx, max_samples, wait_s, last_seq, got,
+                     [&](int n, int r, cf v) { o[static_cast<size_t>(n) * nrx + r] = v; });
+    }
+    if (got.err) throw std::system_error(got.err, std::generic_category(), "recvmmsg");
+    out.resize({static_cast<py::ssize_t>(got.n), static_cast<py::ssize_t>(nrx)});
+    return py::make_tuple(out, got.lost, got.gaps, last_seq, got.packets);
+}
+
+// As receive_iq, into out (nrx, cap) from column at: a row per receiver, so each receiver's samples are contiguous, and
+// nothing is allocated (on the board, allocating and freeing receive_iq's arrays cost more than receiving). Takes whole
+// packets while they fit. Returns (samples taken, lost, gaps, last_seq, packets).
+py::tuple receive_iq_into(int fd, py::array_t<cf, py::array::c_style> out, int at, double wait_s, long long last_seq) {
+    if (out.ndim() != 2 || out.shape(0) < 1 || out.shape(0) > 12) throw std::invalid_argument("out: (1 to 12, cap)");
+    const int nrx = static_cast<int>(out.shape(0)), cap = static_cast<int>(out.shape(1));
+    if (at < 0 || at > cap) throw std::invalid_argument("at: 0 to cap");
+    cf* o = out.mutable_data() + at;
+    Received got;
+    {
+        py::gil_scoped_release release;
+        receive_loop(fd, nrx, cap - at, wait_s, last_seq, got,
+                     [&](int n, int r, cf v) { o[static_cast<size_t>(r) * cap + n] = v; });
+    }
+    if (got.err) throw std::system_error(got.err, std::generic_category(), "recvmmsg");
+    return py::make_tuple(got.n, got.lost, got.gaps, last_seq, got.packets);
 }
 
 #endif  // __linux__
@@ -1331,6 +1365,8 @@ PYBIND11_MODULE(_accel, m) {
 #if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
+    m.def("receive_iq_into", &receive_iq_into, py::arg("fd"), py::arg("out"), py::arg("at"), py::arg("wait_s"),
+          py::arg("last_seq"), "receive_iq into out (nrx, cap) from column at: (taken, lost, gaps, last_seq, packets).");
     py::class_<FabricStft>(m, "FabricStft", "The channelizer in a PolarFire board's fabric (see channelizer.py)")
         .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float, bool>(),
              py::arg("window"), py::arg("hop"), py::arg("gain"), py::arg("shared") = false)
