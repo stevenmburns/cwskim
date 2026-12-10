@@ -101,10 +101,15 @@ def split_calls(word: str) -> list[str] | None:
 
 
 def unglue(word: str) -> list[str]:
-    """Split calls off CQ or DE run into them without a gap: "CQCQKG2KJ" is CQ KG2KJ,
+    """Split calls off CQ, DE or TU run into them without a gap: "CQCQKG2KJ" is CQ KG2KJ,
     "CQDEWA8VTD" is CQ DE WA8VTD, "DEJR2IUB" is DE JR2IUB, "CQDEKA0SIXKA0SIXK" is
-    CQ DE KA0SIX KA0SIX K, "DEKI5OEZ5NN5NN" is DE KI5OEZ 5NN 5NN."""
-    if word.startswith("CQ") and not is_call(word):
+    CQ DE KA0SIX KA0SIX K, "DEKI5OEZ5NN5NN" is DE KI5OEZ 5NN 5NN.
+    CQ or TU then a letter is never a call's prefix (Portugal's CQ and Ivory Coast's
+    TU are followed by a digit), so "CQN7US" is CQ N7US and "TUN5EE", a contest
+    runner's "TU N5EE" sent fast, is TU N5EE."""
+    if word.startswith("TU") and word[2:3].isalpha() and (parts := split_calls(word[2:])):
+        return ["TU"] + parts
+    if word.startswith("CQ") and (not is_call(word) or word[2:3].isalpha()):
         rest = word
         while rest.startswith("CQ"):
             rest = rest[2:]
@@ -205,8 +210,21 @@ class CallTracker:
                 continue
             word, self.partial = self.partial, ""
             for w in unglue(word):
+                if self._roger(w, now):
+                    # R then the call. The R isn't a piece of a split call, so it ends
+                    # any run of them rather than joining one.
+                    self._end_run(now)
+                    self.words.append("R")
+                    w = w[1:]
                 found.extend(self._word(w, now))
         return found
+
+    def _roger(self, word: str, now: float) -> bool:
+        """Is word an R ("roger") run into a call copied here: "RN4ZZ" after N4ZZ?
+        R then a letter can start a real call (RN4ZZ, a Russian one), so only when the
+        call without the R has been copied on this channel at least as often."""
+        rest = word[1:]
+        return word.startswith("R") and is_call(rest) and self._count(rest, now) >= max(1, self._count(word, now))
 
     def _word(self, word: str, now: float) -> list[tuple[str, str]]:
         prev = self.words[-1] if self.words else ""
@@ -354,12 +372,14 @@ class CallTracker:
             if call in self.worked and not self.all_calls:
                 continue
             # part of a longer call that also qualified here: T8M in KT8M, KE2B in KE2BVB
-            if any(call in c and c != call and (self._count(c, now) >= self.repeats or c in self.reported)
+            # (but not W8FJ in RW8FJ, a "roger" run into it)
+            if any(call in c and c not in (call, "R" + call) and (self._count(c, now) >= self.repeats or c in self.reported)
                    for c in self.seen):
                 continue
             # a variant of a call already spotted here, unless it is one character longer:
             # then it is the fuller copy (K1M was spotted before K1RM was ever copied whole)
-            if any(similar(call, r) and len(call) != len(r) + 1 for r in self.reported):
+            if any(similar(call, r) and (len(call) != len(r) + 1 or call == "R" + r) and r != "R" + call
+                   for r in self.reported):
                 continue
             self.reported.add(call)
             found.append((call, "CQ" if call in self.cq_context else "DX"))
@@ -376,10 +396,11 @@ class CallTracker:
         """Does call a have better support than b? A decoder loses a character far more
         often than it invents one (a dit missed while locking on, a slow letter split
         off), so a call one character longer that has qualified wins: K1RM over K1M or
-        K1R, KT8M over T8M. Otherwise most decodes, then the longer call."""
-        if len(a) == len(b) + 1 and self._count(a, now) >= self.repeats:
+        K1R, KT8M over T8M. But not by a leading R: "RN4ZZ" is more often a "roger"
+        run into N4ZZ than a lost R. Otherwise most decodes, then the longer call."""
+        if len(a) == len(b) + 1 and self._count(a, now) >= self.repeats and a != "R" + b:
             return True
-        if len(b) == len(a) + 1 and self._count(b, now) >= self.repeats:
+        if len(b) == len(a) + 1 and self._count(b, now) >= self.repeats and b != "R" + a:
             return False
         return (self._count(a, now), len(a)) > (self._count(b, now), len(b))
 
@@ -401,8 +422,10 @@ class SpotFilter:
             if truncation(spot.call, other) and any(
                     spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
                 return False
-            # a misread (one character off), unless it is the fuller copy
-            if other != spot.call and similar(other, spot.call) and len(spot.call) != len(other) + 1 and any(
+            # a misread (one character off), unless it is the fuller copy; an R in front
+            # ("roger") doesn't make a fuller copy, and dropping one doesn't make a misread
+            if other != spot.call and similar(other, spot.call) and other != "R" + spot.call \
+                    and (len(spot.call) != len(other) + 1 or spot.call == "R" + other) and any(
                     spot.time - t < self.hold_s and abs(f - spot.freq_hz) < self.near_hz for t, f in seen):
                 return False
         self.last[spot.call] = recent + [(spot.time, spot.freq_hz)]
