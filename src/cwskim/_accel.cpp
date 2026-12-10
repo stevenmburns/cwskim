@@ -392,6 +392,7 @@ private:
         if (d.size() > 40) d.pop_front();
     }
     static constexpr long spaced_run = 6;                // decoder.SPACED_RUN
+    static constexpr double spaced_shorter = 0.85;       // decoder.SPACED_SHORTER
     static double clip(double x, double lo, double hi) { return std::min(std::max(x, lo), hi); }
     static int pyround(double x) { return static_cast<int>(std::nearbyint(x)); }   // ties to even, as round()
 
@@ -498,6 +499,9 @@ private:
         if (s.spaced < spaced_run) return;
         s.spaced = 0;
         std::deque<double> recent(s.gaps.end() - spaced_run, s.gaps.end());
+        std::vector<double> mid(recent.begin(), recent.end());
+        std::sort(mid.begin(), mid.end());
+        if ((mid[spaced_run / 2 - 1] + mid[spaced_run / 2]) / 2 >= spaced_shorter * s.word_gap) return;
         double logs = 0.0;
         for (const double x : recent) logs += std::log(x);
         const double ch = std::exp(logs / static_cast<double>(recent.size()));
