@@ -382,3 +382,11 @@ def percentile_rows(a: np.ndarray, q: float) -> np.ndarray:
     s = np.partition(a, [lo, hi] if hi != lo else [lo], axis=1)
     t = pos - lo
     return s[:, lo] + t * (s[:, hi] - s[:, lo])
+
+
+def percentile_cols(a: np.ndarray, q: float, cols: np.ndarray | None = None) -> np.ndarray:
+    """percentile_rows for each column of a (rows may be strided), or only the columns in cols."""
+    if accel is not None and hasattr(accel, "percentile_cols") and a.dtype == np.float32 and a.ndim == 2 \
+            and a.strides[1] == a.itemsize:
+        return accel.percentile_cols(a, q, None if cols is None else np.asarray(cols, dtype=np.int64))
+    return percentile_rows(np.ascontiguousarray((a if cols is None else a[:, cols]).T), q)
