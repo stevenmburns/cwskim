@@ -48,8 +48,9 @@ class BandState:
         return max(0.0, self.sent_s - self.dropped_s - self.done_s)
 
 
-def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
-    """One band: feed blocks to a Skimmer, report spots, snapshots and rows."""
+def _worker(i: int, cfg: BandConfig, inq, outq, fabric_shared: bool = False) -> None:
+    """One band: feed blocks to a Skimmer, report spots, snapshots and rows. fabric_shared: the bands take turns
+    with a PolarFire board's channelizer, a frame at a time."""
     import signal
 
     from .skimmer import Skimmer
@@ -61,7 +62,7 @@ def _worker(i: int, cfg: BandConfig, inq, outq) -> None:
     parent = mp.parent_process()
 
     sk = Skimmer(cfg.fs, cfg.center_hz, all_calls=cfg.all_calls, exclude=cfg.exclude,
-                 on_spot=lambda s: outq.put(("spot", i, s)))
+                 on_spot=lambda s: outq.put(("spot", i, s)), fabric_shared=fabric_shared)
     if cfg.rows:
         sk.on_frames = RowMaker(sk, lambda px: outq.put(("row", i, px)))
     last = 0.0
@@ -100,7 +101,9 @@ class ParallelSkimmer:
         depth = max(4, int(queue_s / block_s))
         self.inqs = [ctx.Queue(maxsize=depth) for _ in configs]
         self.outq = ctx.Queue()
-        self.procs = [ctx.Process(target=_worker, args=(i, c, self.inqs[i], self.outq), daemon=True)
+        # with more than one band, every band can use a PolarFire board's channelizer in turn
+        shared = len(configs) > 1
+        self.procs = [ctx.Process(target=_worker, args=(i, c, self.inqs[i], self.outq, shared), daemon=True)
                       for i, c in enumerate(configs)]
         for p in self.procs:
             p.start()

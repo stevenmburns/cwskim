@@ -79,8 +79,9 @@ class Skimmer:
                  exclude: list[tuple[float, float]] | None = None,
                  on_spot: Callable[[Spot], None] | None = None,
                  on_text: Callable[[Channel, str], None] | None = None,
-                 on_frames: Callable[[np.ndarray], None] | None = None):
-        self.stft = Stft(fs, bin_hz, frame_rate)
+                 on_frames: Callable[[np.ndarray], None] | None = None, fabric_shared: bool = False):
+        # fabric_shared: with other bands, take turns with a PolarFire board's channelizer (channelizer.fabric_stft)
+        self.stft = Stft(fs, bin_hz, frame_rate, fabric_shared=fabric_shared)
         self.center_hz = center_hz
         self.detect_db = detect_db          # signal over the band's noise floor to open a channel
         self.keyed_db = keyed_db            # on/off contrast that marks a keyed signal, not a carrier
