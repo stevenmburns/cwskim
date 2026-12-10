@@ -1,0 +1,20 @@
+// chan_window.dtso: the device tree overlay of the channelizer's DMA window (Channelizer.hdl/rtl/chan_block.sv), the AXI4 slave at 0x6002_0000 (16 KB: samples at +0,
+// powers at +0x1000, registers at +0x2000). It adds a UIO device named chan-window, with no interrupt. Load it only on a design built with CHAN=yes (../../Board): on
+// another design nothing may answer at this address, or something else does, and an access to an address that no block answers stalls the processor.
+// make load in this folder loads it (with ../common/load_overlay.sh), and /dev/uioN appears.
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/fabric-bus@40000000";
+		__overlay__ {
+			uio@60020000 {
+				compatible = "generic-uio";
+				linux,uio-name = "chan-window";
+				reg = <0x0 0x60020000 0x0 0x4000>;
+			};
+		};
+	};
+};
