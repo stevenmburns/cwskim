@@ -369,6 +369,14 @@ class HL2Source:
         parts: list[np.ndarray] = []
         have, last_seq, sent, t0 = 0, -1, 0, time.monotonic()
         room = -(-self.block // per_packet) * per_packet             # whole packets, at least a block
+        # With several receivers the radio sends thousands of packets a second, and a few hundred milliseconds
+        # without a core fill the socket's buffer (4 MB at most, net.core.rmem_max): busy skimmer workers did that
+        # on a 4-core board, losing 2% of the packets at five bands. Real-time priority for this thread alone (it
+        # waits in the kernel between batches) stopped 97% of the loss there. Where it is not allowed, carry on.
+        try:
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))   # 0: this thread
+        except (AttributeError, OSError):
+            pass
         while not self._stop.is_set():
             now = time.monotonic() - t0
             while sent < now * TX_PACKETS_PER_S:
