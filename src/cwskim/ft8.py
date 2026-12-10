@@ -20,7 +20,6 @@ one that brings the median DT to its usual small value.
 """
 from __future__ import annotations
 
-import calendar
 import os
 import re
 import shutil
@@ -206,10 +205,9 @@ def dial_for(rec: Recording, mode: str) -> float:
 
 
 def recording_start(path: str) -> float | None:
-    m = re.search(r"(\d{8})_(\d{6})Z", os.path.basename(path))
-    if not m:
-        return None
-    return float(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+    """From the name: 20261209_203634.912Z, or to the second, 20261207_213940Z."""
+    from .sources import stamp_time
+    return stamp_time(path)
 
 
 def estimate_offset(rec: Recording, mode: str = "ft8", dial_hz: float | None = None,
