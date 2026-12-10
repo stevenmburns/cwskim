@@ -496,28 +496,64 @@ public:
         return d;
     }
 
+    // The frames m more samples would complete: frame k is due once due_ + k hop samples have been sent.
+    long long frames_for(long long m) const { return sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_; }
     // Feeds samples and returns the frames they complete, (frames, n) powers times out_scale.
     py::array_t<float> process(py::array_t<cf, py::array::c_style | py::array::forcecast> iq, float out_scale)
     {
-        const cf* x = iq.data();
-        const long long m = iq.size();
-        // the frames these samples complete: frame k is due once due_ + k hop samples have been sent
-        const long long count = sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_;
+        const long long count = frames_for(iq.size());
         py::array_t<float> a({static_cast<py::ssize_t>(count), static_cast<py::ssize_t>(n_)});
         float* o = a.mutable_data();
+        long long made = 0;
         {
             py::gil_scoped_release release;
+            run(iq.data(), iq.size(), [&](const float* p) {
+                float* row = o + static_cast<size_t>(made++) * n_;
+                for (int k = 0; k < n_; ++k) row[k] = p[k] * out_scale;
+            });
+        }
+        return a;
+    }
+    // Feeds samples and puts the frames they complete, times out_scale, straight into the skimmer's history ring
+    // (H, n) and its running sums, as ring_push would: one pass over each frame instead of two. They must be at
+    // most H frames (frames_for). Returns (frames, pos, filled).
+    py::tuple process_ring(py::array_t<cf, py::array::c_style | py::array::forcecast> iq, float out_scale,
+                           py::array_t<float, py::array::c_style> ring, py::array_t<double, py::array::c_style> sums,
+                           int pos, int filled)
+    {
+        if (ring.ndim() != 2 || ring.shape(1) != n_ || sums.size() != n_)
+            throw std::invalid_argument("shapes: ring (H, n), sums (n,)");
+        const int H = static_cast<int>(ring.shape(0));
+        const long long count = frames_for(iq.size());
+        if (count > H) throw std::invalid_argument("more frames than the ring holds: use process");
+        float* r = ring.mutable_data();
+        double* sum = sums.mutable_data();
+        int c = pos, f = filled;
+        {
+            py::gil_scoped_release release;
+            run(iq.data(), iq.size(), [&](const float* p) {
+                ring_row(r + static_cast<size_t>(c) * n_, sum, p, n_, f == H, out_scale);
+                if (f < H) ++f;
+                if (++c == H) c = 0;
+            });
+        }
+        return py::make_tuple(count, c, f);
+    }
+
+private:
+    // Streams m samples through the channelizer, handing each frame's powers (in the DMA buffer) to sink.
+    template <class Sink> void run(const cf* x, long long m, Sink sink)
+    {
+        {
             const float lim = static_cast<float>((1 << 17) - 1);
-            long long at = 0, made = 0;
+            long long at = 0;
             while (at < m) {
                 // the samples up to the one that makes the next frame due, at most what the buffer holds
                 const long long take = std::min({m - at, due_ - sent_, static_cast<long long>(SampleWords / 2)});
                 double t0 = now();
                 const float* xf = reinterpret_cast<const float*>(x + at);
-                for (long long i = 0; i < 2 * take; ++i) {           // re, im, re, im ...
-                    const float v = std::clamp(xf[i] * gain_, -lim - 1, lim);
-                    buf_[i] = static_cast<uint32_t>(static_cast<int32_t>(v + (v < 0 ? -0.5f : 0.5f)));   // ties away from 0
-                }
+                for (long long i = 0; i < 2 * take; ++i)             // re, im, re, im ...
+                    buf_[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
                 double t1 = now();
                 t_[TConvert] += t1 - t0;
                 for (uint32_t done = 0, bytes = static_cast<uint32_t>(take * 8); done < bytes; done += MaxCopy)
@@ -536,19 +572,14 @@ public:
                     copy(WinPowers, BufPhys + PowerOffset + done, std::min(MaxCopy, bytes - done));
                 t0 = now();
                 t_[TOut] += t0 - t1;
-                const float* p = reinterpret_cast<const float*>(buf_ + PowerOffset / 4);
-                float* row = o + static_cast<size_t>(made++) * n_;
-                for (int k = 0; k < n_; ++k) row[k] = p[k] * out_scale;
                 if (w_[RegStatus] & StatusUnderflow) throw std::runtime_error("a power read found the channelizer empty");
+                sink(reinterpret_cast<const float*>(buf_ + PowerOffset / 4));
                 t_[TScale] += now() - t0;
                 due_ += hop_;
                 ++frames_;
             }
         }
-        return a;
     }
-
-private:
     static constexpr unsigned RegControl = 0x2000 / 4, RegHop = 0x2004 / 4, RegWinAddr = 0x2008 / 4,
                               RegWinData = 0x200C / 4, RegStatus = 0x2010 / 4, RegParams = 0x2018 / 4;
     static constexpr uint32_t StatusReady = 1, StatusUnderflow = 2;
@@ -617,6 +648,22 @@ private:
         copy_cpu_ += cpu() - c0;
     }
 
+    // A sample's part as the channelizer takes it: rounded to the nearest integer, ties away from zero, and clipped
+    // to IN_W (18) bits. On RISC-V one conversion rounds that way (rmm) and saturates; clipping the integer after it
+    // gives the same as clipping the float before, without the float compares and the branch on the sign.
+    static int32_t to_input(float v, float lim)
+    {
+#if defined(__riscv)
+        (void)lim;
+        int32_t q;
+        asm("fcvt.w.s %0, %1, rmm" : "=r"(q) : "f"(v));
+        constexpr int32_t hi = (1 << 17) - 1, lo = -(1 << 17);
+        return q > hi ? hi : q < lo ? lo : q;
+#else
+        const float c = std::clamp(v, -lim - 1, lim);
+        return static_cast<int32_t>(c + (c < 0 ? -0.5f : 0.5f));
+#endif
+    }
     static double now()
     {
         timespec t;
@@ -668,6 +715,9 @@ PYBIND11_MODULE(_accel, m) {
         .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float>(),
              py::arg("window"), py::arg("hop"), py::arg("gain"))
         .def("process", &FabricStft::process, py::arg("iq"), py::arg("out_scale"))
+        .def("process_ring", &FabricStft::process_ring, py::arg("iq"), py::arg("out_scale"), py::arg("ring"),
+             py::arg("sums"), py::arg("pos"), py::arg("filled"))
+        .def("frames_for", &FabricStft::frames_for, py::arg("m"))
         .def_property_readonly("n", &FabricStft::n)
         .def_property_readonly("frames", &FabricStft::frames)
         .def("timing", &FabricStft::timing);
