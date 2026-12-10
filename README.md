@@ -99,7 +99,10 @@ truth.
 MOX, so it cannot transmit. Give the radio's address with `--ip` if it is on
 a link-local (169.254.x.x) network. `--record DIR` also saves each band's IQ
 to a 24-bit FLAC (it needs `pip install -e '.[flac]'`), which `cwskim file` can
-replay later; the centre frequency is read from the file name. The live path is tested against a stand-in radio on
+replay later. The file name gives the centre frequency and the UTC time of
+the first sample to the millisecond, as the PC's clock had it
+(`hl2_20m_14074000Hz_192k_20261209_203634.912Z.flac`); older recordings are
+named to the second. The live path is tested against a stand-in radio on
 localhost (`fakeradio.py`). **It hasn't been tried on a real radio yet.**
 
 ## Recordings: FLAC, and playing them back as a radio

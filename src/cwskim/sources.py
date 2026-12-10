@@ -6,7 +6,9 @@ cannot key the transmitter.
 """
 from __future__ import annotations
 
+import os
 import queue
+import re
 import select
 import socket
 import struct
@@ -134,6 +136,24 @@ def _pcm_to_float(raw: bytes, width: int) -> np.ndarray:
         v = np.where(v & 0x800000, v - 0x1000000, v)
         return v.astype(np.float32) / 2 ** 23
     raise ValueError(f"unsupported sample width {width} bytes")
+
+
+def stamp(t: float) -> str:
+    """A recording's start for its file name, UTC to the millisecond:
+    20261209_203634.912Z."""
+    ms = int((t % 1.0) * 1000)
+    return time.strftime("%Y%m%d_%H%M%S", time.gmtime(t)) + f".{ms:03d}Z"
+
+
+def stamp_time(path: str) -> float | None:
+    """Unix time from a name `stamp` made, or from an older one to the second
+    (20261207_213940Z); None if the name has neither."""
+    import calendar
+    m = re.search(r"(\d{8})_(\d{6})(\.\d+)?Z", os.path.basename(path))
+    if not m:
+        return None
+    t = float(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+    return t + (float(m.group(3)) if m.group(3) else 0.0)
 
 
 class IqRecorder:
@@ -270,6 +290,9 @@ class HL2Source:
         self.seq = 0
         self.dropped = 0             # gaps in the stream (each may be many packets)
         self.lost_packets = 0        # IQ packets that never arrived, or were dropped here
+        # Wall-clock time of the first IQ sample: when the first packets arrived,
+        # less the time their samples span. None until they do.
+        self.first_time: float | None = None
         self.q: queue.Queue = queue.Queue(maxsize=200)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -326,6 +349,8 @@ class HL2Source:
                     self.dropped += 1
                 last_seq = seq
                 raw.append(pkt)
+            if self.first_time is None and raw:
+                self.first_time = time.time() - len(raw) * per_packet / self.rate
             if len(raw) * per_packet >= self.block:
                 x = parse_packets(raw, self.nrx)
                 raw = []
@@ -350,6 +375,8 @@ class HL2Source:
             self.lost_packets += lost
             self.dropped += gaps
             if len(x):
+                if self.first_time is None:
+                    self.first_time = time.time() - len(x) / self.rate
                 parts.append(x)
                 have += len(x)
             if have >= self.block:
