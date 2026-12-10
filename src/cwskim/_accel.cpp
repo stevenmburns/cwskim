@@ -33,6 +33,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
@@ -832,7 +833,7 @@ public:
         if (shared) {
             win_fd_ = open_device(uio("chan-window"), win_what);
             dma_fd_ = open_device(uio("dma-controller@60010000"), "the fabric DMA controller");
-            lock_turn();                 // the settings below are the same for every shared user
+            lock_init();                 // the settings below are the same for every shared user
         } else {
             win_fd_ = open_locked(uio("chan-window"), win_what);
             dma_fd_ = open_locked(uio("dma-controller@60010000"), "the fabric DMA controller");
@@ -841,7 +842,12 @@ public:
         dma_ = static_cast<volatile uint32_t*>(map(dma_fd_, 0x1000, "the DMA controller"));
         buf_fd_ = ::open("/dev/udmabuf-ddr-c0", O_RDWR);
         if (buf_fd_ < 0) throw std::system_error(errno, std::generic_category(), "/dev/udmabuf-ddr-c0");
-        buf_ = static_cast<uint32_t*>(map(buf_fd_, BufBytes, "/dev/udmabuf-ddr-c0"));
+        // Without shared the first BufBytes of the buffer; shared users each claim a slot of BufBytes after it, so
+        // their samples, powers and descriptors are their own and only the DMA chains need the fabric's lock.
+        size_t offset = 0;
+        if (shared) offset = BufBytes * static_cast<size_t>(1 + claim_slot());
+        phys_ = BufPhys + static_cast<uint32_t>(offset);
+        buf_ = static_cast<uint32_t*>(map(buf_fd_, BufBytes, "/dev/udmabuf-ddr-c0", static_cast<off_t>(offset)));
         const uint32_t params = w_[RegParams];
         if ((1 << (params & 0xFF)) != n_ || ((params >> 8) & 0xFF) != 18 || ((params >> 16) & 0xFF) != 2)
             throw std::runtime_error("the channelizer is " + std::to_string(1 << (params & 0xFF)) +
@@ -871,7 +877,7 @@ public:
         if (buf_) ::munmap(buf_, BufBytes);
         if (w_) ::munmap(const_cast<uint32_t*>(w_), 0x4000);
         if (dma_) ::munmap(const_cast<uint32_t*>(dma_), 0x1000);
-        for (int fd : {buf_fd_, dma_fd_, win_fd_})
+        for (int fd : {buf_fd_, dma_fd_, win_fd_, slot_fd_})
             if (fd >= 0) ::close(fd);
     }
 
@@ -896,7 +902,7 @@ public:
     long long frames_for(long long m) const
     {
         if (shared_) {                   // the history holds what the next frame starts with
-            const long long have = static_cast<long long>(hist_.size()) + m;
+            const long long have = have_ - start_ + m;
             return have < n_ ? 0 : 1 + (have - n_) / hop_;
         }
         return sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_;
@@ -976,7 +982,7 @@ private:
                 add_powers();
             }
             for (uint32_t done = 0, bytes = static_cast<uint32_t>(take * 8); done < bytes; done += MaxCopy)
-                xfers_.push_back({BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done)});
+                xfers_.push_back({phys_ + done, WinSamples, std::min(MaxCopy, bytes - done)});
             chain();
             t0 = now();
             t_[TDma] += t0 - t1;
@@ -1006,55 +1012,93 @@ private:
             t_[TSink] += now() - t0;
         }
     }
-    // Shared: keeps the samples the next frame needs, and for each frame takes the fabric, sends its N samples, waits
-    // for it, reads its powers and gives the fabric back. The stream is reset first, so the fabric's count of samples
-    // since the last frame is 0 whoever used it before.
+    // Shared: converts each sample once, into this user's slot, and for each frame takes the fabric only to send the
+    // frame's N samples (from the slot, where the frames overlap) and read its powers into the slot; the powers go on
+    // after the fabric is given back. The stream is reset first, so the fabric's count of samples since the last
+    // frame is 0 whoever used it before.
     template <class Sink> void run_shared(const cf* x, long long m, Sink& sink)
     {
         const float lim = static_cast<float>((1 << 17) - 1);
-        hist_.insert(hist_.end(), x, x + m);
-        size_t start = 0;
-        while (hist_.size() - start >= static_cast<size_t>(n_)) {
-            double t0 = now();
-            lock_turn();
-            double t1 = now();
-            t_[TLock] += t1 - t0;
-            try {
-                w_[RegControl] = 1;
-                w_[RegStatus] = StatusUnderflow;
-                const float* xf = reinterpret_cast<const float*>(hist_.data() + start);
-                for (int i = 0; i < 2 * n_; ++i) buf_[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
-                t0 = now();
-                t_[TConvert] += t0 - t1;
-                xfers_.clear();
-                for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 8; done < bytes; done += MaxCopy)
-                    xfers_.push_back({BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done)});
-                chain();
-                t1 = now();
-                t_[TDma] += t1 - t0;
-                wait_ready();
-                t0 = now();
-                t_[TWait] += t0 - t1;
-                xfers_.clear();
-                add_powers();
-                chain();
-                t1 = now();
-                t_[TDma] += t1 - t0;
-                read_frame(sink);
-                t_[TSink] += now() - t1;
-            } catch (...) {
-                ::flock(win_fd_, LOCK_UN);
-                throw;
+        const long long cap = static_cast<long long>(SampleWords / 2);
+        long long at = 0;
+        while (at < m) {
+            if (have_ == cap) {                          // full: keep what the next frame needs, at the front
+                std::memmove(buf_, buf_ + 2 * start_, static_cast<size_t>(have_ - start_) * 8);
+                have_ -= start_;
+                start_ = 0;
             }
-            ::flock(win_fd_, LOCK_UN);
-            start += static_cast<size_t>(hop_);
-            sent_ += hop_;
+            const long long take = std::min(m - at, cap - have_);
+            double t0 = now();
+            const float* xf = reinterpret_cast<const float*>(x + at);
+            uint32_t* o = buf_ + 2 * have_;
+            for (long long i = 0; i < 2 * take; ++i) o[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
+            t_[TConvert] += now() - t0;
+            have_ += take;
+            at += take;
+            while (have_ - start_ >= n_) {
+                shared_frame(sink);
+                start_ += hop_;
+                sent_ += hop_;
+            }
         }
-        hist_.erase(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(start));
     }
-    // Takes the window device's lock: shared users hold it for a frame, so wait for it, but not for ever (a FabricStft
-    // without shared holds it for good).
+    template <class Sink> void shared_frame(Sink& sink)
+    {
+        double t0 = now();
+        lock_turn();
+        double t1 = now();
+        t_[TLock] += t1 - t0;
+        try {
+            w_[RegControl] = 1;
+            w_[RegStatus] = StatusUnderflow;
+            xfers_.clear();
+            const uint32_t from = phys_ + static_cast<uint32_t>(start_) * 8;
+            for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 8; done < bytes; done += MaxCopy)
+                xfers_.push_back({from + done, WinSamples, std::min(MaxCopy, bytes - done)});
+            chain();
+            t0 = now();
+            t_[TDma] += t0 - t1;
+            wait_ready();
+            t1 = now();
+            t_[TWait] += t1 - t0;
+            xfers_.clear();
+            add_powers();
+            chain();
+            t_[TDma] += now() - t1;
+        } catch (...) {
+            ::flock(win_fd_, LOCK_UN);
+            throw;
+        }
+        ::flock(win_fd_, LOCK_UN);
+        t0 = now();
+        read_frame(sink);
+        t_[TSink] += now() - t0;
+    }
+    // Takes the window device's lock, waiting in the kernel's queue for the other shared users (each holds it for a
+    // frame's two chains).
     void lock_turn()
+    {
+        while (::flock(win_fd_, LOCK_EX) != 0)
+            if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "flock");
+    }
+    // Claims the first free slot of the DMA buffer for this user's life (a lock file each in /run/lock).
+    int claim_slot()
+    {
+        const int slots = static_cast<int>(BufTotal / BufBytes) - 1;
+        for (int k = 0; k < slots; ++k) {
+            const std::string path = "/run/lock/cwskim-fabric-slot" + std::to_string(k);
+            const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+            if (fd < 0) throw std::system_error(errno, std::generic_category(), path);
+            if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                slot_fd_ = fd;
+                return k;
+            }
+            ::close(fd);
+        }
+        throw std::runtime_error("every slot of the fabric's DMA buffer is in use (" + std::to_string(slots) + ")");
+    }
+    // The constructor's turn: a FabricStft without shared holds the lock for good, so do not wait for ever.
+    void lock_init()
     {
         for (int tries = 0; ::flock(win_fd_, LOCK_EX | LOCK_NB) != 0; ++tries) {
             if (errno != EWOULDBLOCK && errno != EINTR) throw std::system_error(errno, std::generic_category(), "flock");
@@ -1070,7 +1114,7 @@ private:
     void add_powers()
     {
         for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 4; done < bytes; done += MaxCopy)
-            xfers_.push_back({WinPowers, BufPhys + PowerOffset + done, std::min(MaxCopy, bytes - done)});
+            xfers_.push_back({WinPowers, phys_ + PowerOffset + done, std::min(MaxCopy, bytes - done)});
     }
     template <class Sink> void read_frame(Sink& sink)
     {
@@ -1084,6 +1128,7 @@ private:
     static constexpr uint32_t WinSamples = 0x60020000u, WinPowers = 0x60021000u;
     static constexpr uint32_t BufPhys = 0x88000000u;     // udmabuf-ddr-c0
     static constexpr size_t BufBytes = 1u << 20;         // samples in the first half; a frame of powers, then descriptors
+    static constexpr size_t BufTotal = 32u << 20;        // the whole u-dma-buf buffer: shared users' slots follow
     static constexpr uint32_t PowerOffset = 1u << 19;
     static constexpr size_t SampleWords = PowerOffset / 4;
     static constexpr uint32_t DescOffset = 3u << 18;     // the chains' external descriptors, after the powers
@@ -1130,9 +1175,9 @@ private:
         return fd;
     }
 
-    static void* map(int fd, size_t bytes, const char* what)
+    static void* map(int fd, size_t bytes, const char* what, off_t offset = 0)
     {
-        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
         if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), std::string("mmap ") + what);
         return p;
     }
@@ -1161,7 +1206,7 @@ private:
             e[1] = xfers_[i].bytes;
             e[2] = xfers_[i].src;
             e[3] = xfers_[i].dst;
-            e[4] = i + 1 < k ? BufPhys + DescOffset + static_cast<uint32_t>(i) * 32 : 0;
+            e[4] = i + 1 < k ? phys_ + DescOffset + static_cast<uint32_t>(i) * 32 : 0;
             e[0] = DmaCopy | (i + 1 < k ? DmaChainExt : DmaLast);
         }
         io_fence();                                      // the samples and descriptors reach memory before the copy starts
@@ -1169,7 +1214,7 @@ private:
         d[1] = xfers_[0].bytes;
         d[2] = xfers_[0].src;
         d[3] = xfers_[0].dst;
-        d[4] = k > 1 ? BufPhys + DescOffset : 0;
+        d[4] = k > 1 ? phys_ + DescOffset : 0;
         d[0] = DmaCopy | (k > 1 ? DmaChainExt : DmaLast);
         dma_[DmaStart] = 1;
         pollfd p{dma_fd_, POLLIN, 0};
@@ -1239,7 +1284,11 @@ private:
     long long copies_ = 0;
     long long due_;                                      // samples sent when the next frame is due
     bool shared_ = false;
-    std::vector<cf> hist_;                            // shared: the samples the next frames need
+    // shared: the slot (a lock file held for life), and the slot's samples, converted once: the next frame starts at
+    // start_, and have_ are stored
+    int slot_fd_ = -1;
+    long long have_ = 0, start_ = 0;
+    uint32_t phys_ = BufPhys;                         // the physical address of buf_
 };
 #endif  // __linux__
 
