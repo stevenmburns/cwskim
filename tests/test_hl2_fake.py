@@ -37,6 +37,8 @@ def test_live_path_against_fake_radio(tmp_path):
         sks = [Skimmer(fs, f) for f in freqs]
         rec = sources.IqRecorder(str(tmp_path / "rx.wav"), fs)
         src = sources.HL2Source("127.0.0.1", freqs, rate=fs, lna_db=20)
+        assert src.first_time is None
+        wall0 = time.time()
         src.start()
         t0 = time.monotonic()
         for blocks in src:
@@ -48,6 +50,9 @@ def test_live_path_against_fake_radio(tmp_path):
                 break
         src.stop()
         rec.close()
+        # the first sample's time: after the start command, and soon after (the
+        # fake sends as soon as it is told to)
+        assert wall0 - 0.05 < src.first_time < wall0 + 0.5
         # what the host told the radio
         assert not radio.mox_seen
         assert radio.regs[0x00][0] == 0                                  # 48 ksps

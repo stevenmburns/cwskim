@@ -148,10 +148,9 @@ def _recording_start(path: str) -> float:
     """Unix time a recording started: from the name `cwskim hl2 --record` gives it
     (..._20261207_213940Z.wav), else the file's modification time (when it ended)
     less its length."""
-    import calendar
-    m = re.search(r"(\d{8})_(\d{6})Z", os.path.basename(path))
-    if m:
-        return float(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+    t = sources.stamp_time(path)
+    if t is not None:
+        return t
     fs, frames = sources.iq_info(path)
     return os.path.getmtime(path) - frames / fs
 
@@ -350,18 +349,25 @@ def cmd_hl2(a: argparse.Namespace) -> None:
     recorders = []
     if a.record:
         os.makedirs(a.record, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
+
+    def open_recorders(n: int) -> None:
+        # Named for the first sample's arrival, to the millisecond: the files
+        # open once the radio has sent it.
+        t = src.first_time if src.first_time is not None else time.time() - n / a.rate
         for b in bands:
             ext = "wav" if a.record_wav else "flac"
-            path = os.path.join(a.record, f"hl2_{b}m_{int(centers[b])}Hz_{a.rate // 1000}k_{stamp}.{ext}")
+            path = os.path.join(a.record, f"hl2_{b}m_{int(centers[b])}Hz_{a.rate // 1000}k_{sources.stamp(t)}.{ext}")
             recorders.append(sources.IqRecorder(path, a.rate))
-            print(f"recording {path}")
+            print(f"recording {path}", flush=True)
+
     src.start()
     last = last_warn = time.time()
     samples, stop_at = 0, a.seconds * a.rate if a.seconds else None
     try:
         for blocks in src:
             par.feed(blocks)
+            if a.record and not recorders:
+                open_recorders(len(blocks[0]))
             for rec, x in zip(recorders, blocks):
                 rec.write(x)
             samples += len(blocks[0])

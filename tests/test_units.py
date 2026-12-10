@@ -1,3 +1,4 @@
+import calendar
 import struct
 
 import numpy as np
@@ -258,6 +259,15 @@ def test_four_character_piece_of_a_split_call():
     assert "N6RUN" in spots_from("CQ N6RUN EE NE DE N 6RUN E R CQ DE N 6RUN K ")
 
 
+def test_stamp_names_the_millisecond_and_reads_back():
+    t = calendar.timegm((2026, 12, 9, 20, 36, 34, 0, 0, 0)) + 0.9128
+    assert sources.stamp(t) == "20261209_203634.912Z"
+    assert sources.stamp_time(f"/x/hl2_20m_14074000Hz_192k_{sources.stamp(t)}.flac") == pytest.approx(t, abs=1e-3)
+    old = "hl2_20m_14060000Hz_192k_20261207_213940Z.flac"            # to the second, as before
+    assert sources.stamp_time(old) == calendar.timegm((2026, 12, 7, 21, 39, 40, 0, 0, 0))
+    assert sources.stamp_time("rx.wav") is None
+
+
 def test_recording_start_from_the_file_name(tmp_path):
     import calendar
 
@@ -265,6 +275,9 @@ def test_recording_start_from_the_file_name(tmp_path):
     p = tmp_path / "hl2_20m_14060000Hz_192k_20261207_213940Z.wav"
     synth.write_iq_wav(str(p), np.zeros(4800, np.complex64), 48000)
     assert _recording_start(str(p)) == calendar.timegm((2026, 12, 7, 21, 39, 40, 0, 0, 0))
+    # to the millisecond, as hl2 --record now names them
+    p = tmp_path / "hl2_20m_14074000Hz_192k_20261209_203634.912Z.flac"
+    assert _recording_start(str(p)) == pytest.approx(calendar.timegm((2026, 12, 9, 20, 36, 34, 0, 0, 0)) + 0.912)
     q = tmp_path / "plain.wav"
     synth.write_iq_wav(str(q), np.zeros(48000, np.complex64), 48000)
     assert abs(_recording_start(str(q)) - (q.stat().st_mtime - 1.0)) < 1e-3
