@@ -69,6 +69,12 @@ def test_dial_for_picks_the_band_s_frequency():
     assert ft8.dial_for(rec, "ft4") == 14.080e6
 
 
+def test_recording_start_to_the_millisecond():
+    assert ft8.recording_start("hl2_20m_14074000Hz_192k_20261209_203634.912Z.flac") == pytest.approx(1796848594.912)
+    assert ft8.recording_start("hl2_20m_14060000Hz_192k_20261207_213940Z.flac") == 1796679580.0
+    assert ft8.recording_start("rx.wav") is None
+
+
 needs_wsjtx = pytest.mark.skipif(not (shutil.which("jt9") and shutil.which("ft8sim")),
                                  reason="needs WSJT-X's jt9 and ft8sim")
 
