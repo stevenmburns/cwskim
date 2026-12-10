@@ -77,6 +77,8 @@ class CwDecoder:
         self.noise = 0.0
         self.valid = False
         self.n_marks = 0              # marks so far
+        # with the C++ extension, the array stage keeps hist, tail, sm_hist and sm_wait itself
+        self._ks = accel.KeyState(self.hist_len) if accel is not None else None
         self._snap = None             # (state at the start of this over, its mark count)
         self._blocks: list = []       # input since then, to decode again at the over's own speed
         self._held: list[str] = []    # text decoded since then, not yet released
@@ -142,6 +144,8 @@ class CwDecoder:
         c.pending = [list(r) for r in self.pending]
         c.marks = collections.deque(self.marks, maxlen=self.marks.maxlen)
         c.gaps = collections.deque(self.gaps, maxlen=self.gaps.maxlen)
+        if self._ks is not None:
+            c._ks = self._ks.clone()
         self._snap, self._blocks, self._held = keep
         return c
 
@@ -155,10 +159,9 @@ class CwDecoder:
         self.noise = RAYLEIGH_MEAN * noise_rms
         span = max(1, int(round(SMOOTH_DITS * self.dit)))
         w = max(2, int(round(LOCAL_DITS * self.dit)))
-        if accel is not None:
-            (self.hist, self.sig, self.valid, self.tail, self.sm_wait, self.sm_hist, n, edges,
-             last_one) = accel.key_block(self.hist, amp, self.hist_len, self.tail, self.sm_wait, self.sm_hist,
-                                         span, w, self.noise, self.min_snr, self.state, FLOOR, FLOOR_NOISE)
+        if self._ks is not None:
+            self.sig, self.valid, n, edges, last_one = self._ks.step(amp, span, w, self.noise, self.min_snr,
+                                                                    self.state, FLOOR, FLOOR_NOISE)
         else:
             n, edges, last_one = self._key_states(amp, span, w)
 
@@ -184,7 +187,7 @@ class CwDecoder:
         return "".join(out)
 
     def _key_states(self, amp: np.ndarray, span: int, w: int) -> tuple[int, list[int], int]:
-        """The array stage of _feed in NumPy (the reference for accel.key_block): the
+        """The array stage of _feed in NumPy (the reference for accel.KeyState): the
         levels, the key state of the frames decided now, and where it changes.
         Returns (frames decided, indexes where the state changes, index of the last
         key-down frame or -1)."""

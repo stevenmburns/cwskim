@@ -32,6 +32,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -128,69 +129,122 @@ float percentile(std::vector<float> v, double q) {
     return a + static_cast<float>(pos - lo) * (b - a);
 }
 
-py::tuple key_block(const farr& hist_in, const farr& amp_in, int hist_len, const farr& tail_in,
-                    const farr& wait_in, const farr& smh_in, int span, int w, double noise, double min_snr,
-                    int start, double floor_frac, double floor_noise) {
-    std::vector<float> amp = vec(amp_in), hist = vec(hist_in), tail = vec(tail_in);
-    std::vector<float> wait = vec(wait_in), smh = vec(smh_in);
-    const size_t na = amp.size();
-    // the last six seconds and their 95th percentile
-    hist.insert(hist.end(), amp.begin(), amp.end());
-    if (hist.size() > static_cast<size_t>(hist_len)) hist.erase(hist.begin(), hist.end() - hist_len);
-    const double long_sig = hist.empty() ? 0.0 : static_cast<double>(percentile(hist, 95));
-    const bool valid = long_sig > min_snr * noise;
-    // moving average over span frames, carrying the tail across blocks
-    std::vector<float> x(tail);
-    x.insert(x.end(), amp.begin(), amp.end());
-    const size_t need = static_cast<size_t>(span - 1);
-    if (tail.size() < need) x.insert(x.begin(), need - tail.size(), x.empty() ? 0.0f : x[0]);
-    std::vector<float> sm(na);
-    const float k = 1.0f / static_cast<float>(span);
-    for (size_t j = 0; j < na; ++j) {
-        const size_t s0 = x.size() - na + j + 1 - span;
-        float acc = 0.0f;
-        for (int i = 0; i < span; ++i) acc += x[s0 + i] * k;
-        sm[j] = acc;
+// CwDecoder's array stage (_key_states in NumPy), with its state kept here between blocks: the last hist_len
+// amplitudes and their 95th percentile, the smoothing's tail, the smoothed frames not yet decided and the last 400
+// decided. Passing that state in and out as arrays cost more than the work itself on the board (a NumPy array is
+// 14 us to make there), and so did the percentile: the window is also kept sorted, a block merged in (and the values
+// leaving skipped) in one pass, so the percentile's two order statistics are read where they are.
+class KeyState {
+public:
+    explicit KeyState(int hist_len) : hist_len_(hist_len)
+    {
+        if (hist_len < 1) throw std::invalid_argument("hist_len must be at least 1");
     }
-    std::vector<float> new_tail(x.end() - std::min<size_t>(16, x.size()), x.end());
-    // frames decided now, and their key-down level: the largest over w + span frames
-    std::vector<float> buf(wait);
-    buf.insert(buf.end(), sm.begin(), sm.end());
-    const size_t n = buf.size() > static_cast<size_t>(span) ? buf.size() - span : 0;
-    std::vector<float> z;
-    const size_t np_ = std::min<size_t>(w - 1, smh.size());
-    z.assign(static_cast<size_t>(w - 1) - np_, buf.empty() ? 0.0f : buf[0]);
-    z.insert(z.end(), smh.end() - np_, smh.end());
-    z.insert(z.end(), buf.begin(), buf.end());
-    const double fl = std::max({floor_frac * long_sig, std::min(0.45 * long_sig, floor_noise * noise), 3.2 * noise});
-    const float floor_f = static_cast<float>(fl), nf = static_cast<float>(noise);
-    std::vector<int8_t> state(n);
-    int8_t cur = static_cast<int8_t>(start);
-    for (size_t i = 0; i < n; ++i) {
-        float local = *std::max_element(z.begin() + i, z.begin() + i + w + span);
-        local = std::max(local, floor_f);
-        if (valid) {
-            const float hi = nf + 0.55f * (local - nf), lo = nf + 0.40f * (local - nf);
-            if (buf[i] > hi) cur = 1;
-            else if (buf[i] < lo) cur = 0;
-        } else {
-            cur = 0;
+    KeyState clone() const { return *this; }
+    // One block of amplitudes. Returns (sig, valid, frames decided, indexes where the key state changes, index of the
+    // last key-down frame or -1), with the same arithmetic as _key_states.
+    py::tuple step(const farr& amp_in, int span, int w, double noise, double min_snr, int start, double floor_frac,
+                   double floor_noise)
+    {
+        if (span < 1 || w < 2) throw std::invalid_argument("span must be at least 1 and w at least 2");
+        const float* amp = amp_in.data();
+        const size_t na = static_cast<size_t>(amp_in.size());
+        // the last six seconds and their 95th percentile
+        slide(amp, na);
+        const double long_sig = hist_.empty() ? 0.0 : static_cast<double>(p95());
+        const bool valid = long_sig > min_snr * noise;
+        // moving average over span frames, carrying the tail across blocks
+        std::vector<float> x(tail_);
+        x.insert(x.end(), amp, amp + na);
+        const size_t need = static_cast<size_t>(span - 1);
+        if (tail_.size() < need) x.insert(x.begin(), need - tail_.size(), x.empty() ? 0.0f : x[0]);
+        std::vector<float> sm(na);
+        const float k = 1.0f / static_cast<float>(span);
+        for (size_t j = 0; j < na; ++j) {
+            const size_t s0 = x.size() - na + j + 1 - span;
+            float acc = 0.0f;
+            for (int i = 0; i < span; ++i) acc += x[s0 + i] * k;
+            sm[j] = acc;
         }
-        state[i] = cur;
+        tail_.assign(x.end() - std::min<size_t>(16, x.size()), x.end());
+        // frames decided now, and their key-down level: the largest over w + span frames
+        std::vector<float> buf(wait_);
+        buf.insert(buf.end(), sm.begin(), sm.end());
+        const size_t n = buf.size() > static_cast<size_t>(span) ? buf.size() - span : 0;
+        std::vector<float> z;
+        const size_t np_ = std::min<size_t>(w - 1, smh_.size());
+        z.assign(static_cast<size_t>(w - 1) - np_, buf.empty() ? 0.0f : buf[0]);
+        z.insert(z.end(), smh_.end() - np_, smh_.end());
+        z.insert(z.end(), buf.begin(), buf.end());
+        const double fl = std::max({floor_frac * long_sig, std::min(0.45 * long_sig, floor_noise * noise), 3.2 * noise});
+        const float floor_f = static_cast<float>(fl), nf = static_cast<float>(noise);
+        py::list edges;
+        int8_t cur = static_cast<int8_t>(start), prev = cur;
+        int last_one = -1;
+        for (size_t i = 0; i < n; ++i) {
+            float local = *std::max_element(z.begin() + i, z.begin() + i + w + span);
+            local = std::max(local, floor_f);
+            if (valid) {
+                const float hi = nf + 0.55f * (local - nf), lo = nf + 0.40f * (local - nf);
+                if (buf[i] > hi) cur = 1;
+                else if (buf[i] < lo) cur = 0;
+            } else {
+                cur = 0;
+            }
+            if (cur != prev) edges.append(static_cast<int>(i));
+            prev = cur;
+            if (cur) last_one = static_cast<int>(i);
+        }
+        smh_.insert(smh_.end(), buf.begin(), buf.begin() + n);
+        if (smh_.size() > 400) smh_.erase(smh_.begin(), smh_.end() - 400);
+        wait_.assign(buf.begin() + n, buf.end());
+        return py::make_tuple(long_sig, valid, static_cast<int>(n), edges, last_one);
     }
-    smh.insert(smh.end(), buf.begin(), buf.begin() + n);
-    if (smh.size() > 400) smh.erase(smh.begin(), smh.end() - 400);
-    std::vector<int> edges;
-    int prev = start, last_one = -1;
-    for (size_t i = 0; i < n; ++i) {
-        if (state[i] != prev) edges.push_back(static_cast<int>(i));
-        prev = state[i];
-        if (state[i]) last_one = static_cast<int>(i);
+
+private:
+    // hist_ gains the block and loses what falls out of the window; sorted_ follows it in one merge
+    void slide(const float* amp, size_t na)
+    {
+        std::vector<float> in(amp, amp + na), out;
+        for (size_t j = 0; j < na; ++j) hist_.push_back(amp[j]);
+        while (hist_.size() > static_cast<size_t>(hist_len_)) {
+            out.push_back(hist_.front());
+            hist_.pop_front();
+        }
+        std::sort(in.begin(), in.end());
+        std::sort(out.begin(), out.end());
+        merged_.clear();
+        merged_.reserve(hist_.size());
+        size_t i = 0, j = 0, o = 0;
+        while (i < sorted_.size() || j < in.size()) {
+            if (i < sorted_.size() && o < out.size() && sorted_[i] == out[o]) {   // one leaving value: skip it
+                ++i;
+                ++o;
+            } else if (j < in.size() && (i == sorted_.size() || in[j] < sorted_[i])) {
+                merged_.push_back(in[j++]);
+            } else {
+                merged_.push_back(sorted_[i++]);
+            }
+        }
+        if (o != out.size() || merged_.size() != hist_.size())
+            throw std::runtime_error("KeyState: a value left the window that was not in it (NaN?)");
+        sorted_.swap(merged_);
     }
-    return py::make_tuple(arr(hist.data(), hist.size()), long_sig, valid, arr(new_tail.data(), new_tail.size()),
-                          arr(buf.data() + n, buf.size() - n), arr(smh.data(), smh.size()), static_cast<int>(n),
-                          edges, last_one);
-}
+    // percentile(hist, 95): the order statistics at lo and lo + 1, interpolated
+    float p95() const
+    {
+        const size_t n = sorted_.size();
+        const double pos = 95.0 / 100 * static_cast<double>(n - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos));
+        const size_t hi = std::min(lo + 1, n - 1);
+        const float a = sorted_[lo], b = sorted_[hi];
+        return a + static_cast<float>(pos - static_cast<double>(lo)) * (b - a);
+    }
+    int hist_len_;
+    std::deque<float> hist_;
+    std::vector<float> sorted_, merged_;              // hist_ in order; the next sorted_, kept for its capacity
+    std::vector<float> tail_, wait_, smh_;
+};
 
 // The decoder's two-group split of marks or gaps: sort, take logs, and split where the
 // variance between the groups is largest (decoder.otsu), trying splits first..n-1-last.
@@ -769,7 +823,11 @@ PYBIND11_MODULE(_accel, m) {
     m.doc() = "C++ for cwskim's costliest stages (optional; NumPy is the fallback)";
     m.def("stft_powers", &stft_powers, py::arg("buf"), py::arg("window"), py::arg("hop"), py::arg("count"),
           py::arg("scale"), "Short-time FFT powers, as channelizer.Stft.process computes them.");
-    m.def("key_block", &key_block, "CwDecoder._feed's array stage: levels, smoothing, key state and its edges.");
+    py::class_<KeyState>(m, "KeyState", "CwDecoder's array stage, with its state: levels, smoothing, key state.")
+        .def(py::init<int>(), py::arg("hist_len"))
+        .def("step", &KeyState::step, py::arg("amp"), py::arg("span"), py::arg("w"), py::arg("noise"),
+             py::arg("min_snr"), py::arg("start"), py::arg("floor_frac"), py::arg("floor_noise"))
+        .def("clone", &KeyState::clone);
 #if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
