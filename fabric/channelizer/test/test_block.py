@@ -24,7 +24,8 @@ HOP = int(os.environ.get("HOP", "60"))
 N = 1 << LOG2N
 IN_W, KEEP = 18, 2
 SAMPLES, POWERS, REGS, NOWHERE = 0x0000, 0x1000, 0x2000, 0x3000
-CONTROL, R_HOP, WIN_ADDR, WIN_DATA, STATUS, FRAMES, PARAMS = (REGS + 4 * k for k in range(7))
+CONTROL, R_HOP, WIN_ADDR, WIN_DATA, STATUS, FRAMES, PARAMS, BAND = (REGS + 4 * k for k in range(8))
+BANDS = 8                                                            # chan_block's default
 OKAY, SLVERR, DECERR = 0, 2, 3
 
 
@@ -154,7 +155,12 @@ async def test_registers_and_errors(dut):
     """PARAMS, HOP and WIN_ADDR read back; unsupported bursts get SLVERR, the fourth window DECERR; an empty power read
     returns 0 and sets UNDERFLOW, which a write of bit 1 clears."""
     axi = await start(dut, random.Random(1))
-    assert await axi.rreg(PARAMS) == LOG2N | (IN_W << 8) | (KEEP << 16)
+    assert await axi.rreg(PARAMS) == LOG2N | (IN_W << 8) | (KEEP << 16) | (BANDS << 24)
+    await axi.wreg(BAND, 5)
+    assert await axi.rreg(BAND) == 5
+    await axi.wreg(BAND, BANDS)                                     # no such band: kept
+    assert await axi.rreg(BAND) == 5
+    await axi.wreg(BAND, 0)
     await axi.wreg(R_HOP, 123)
     assert await axi.rreg(R_HOP) == 123
     await axi.wreg(WIN_ADDR, 5)
@@ -246,3 +252,84 @@ async def test_writes_wait_for_reads(dut):
     await axi.wreg(CONTROL, 1)
     await ClockCycles(dut.aclk, 4)
     assert await axi.rreg(FRAMES) == 0 and await axi.rreg(STATUS) == 0b100
+
+
+def beats_of(re: list[int], im: list[int]) -> list[int]:
+    return [w for r, i in zip(re, im) for w in (r & 0x3FFFF, i & 0x3FFFF)]
+
+
+async def write_samples(axi: Axi, re: list[int], im: list[int]) -> None:
+    """Samples in bursts of at most 256 beats, as the DMA controller sends them."""
+    beats = beats_of(re, im)
+    for k in range(0, len(beats), 256):
+        assert await axi.write(SAMPLES, beats[k:k + 256]) == OKAY
+
+
+def frames_due(sent: int, more: int, hop: int) -> int:
+    """Frames a band makes while its samples sent so far go from sent to sent + more."""
+    def made(k: int) -> int:
+        return 0 if k < N else 1 + (k - N) // hop
+    return made(sent + more) - made(sent)
+
+
+@cocotb.test(timeout_time=10, timeout_unit="ms")                 # passing takes 0.2 ms at 256 points, 2.5 at 4096
+async def test_bands_take_turns(dut):
+    """Three bands take turns, as cwskim's bands do on the board: in its turn a band selects itself (BAND), sends a
+    run of its samples of random length and reads the frames that run completes. Each band's frames are the model's
+    for that band alone, bit for bit, however the turns fall. Then CONTROL bit 1 clears one band's stream and no
+    other's: that band starts again from its first sample, the others carry on."""
+    rng = random.Random(5)
+    axi = await start(dut, rng)
+    window = np.hanning(N)
+    await setup(axi, window, HOP)
+    coeffs = m.window_coefficients(window)
+    nb, frames = 3, 4 if LOG2N >= 12 else 7
+    count = N + (frames - 1) * HOP + HOP // 3
+    more = [band(count + 2 * HOP, seed=30 + b) for b in range(nb)]  # the whole of each stream; the first count first
+    streams = more
+    sent = [0] * nb
+    got: list[list[np.ndarray]] = [[] for _ in range(nb)]
+
+    async def turn(b: int, n: int) -> None:
+        re, im = streams[b]
+        n = min(n, count - sent[b])
+        await axi.wreg(BAND, b)
+        k = frames_due(sent[b], n, HOP)
+        await write_samples(axi, re[sent[b]:sent[b] + n], im[sent[b]:sent[b] + n])
+        sent[b] += n
+        for _ in range(k):
+            got[b].append(await read_frame(axi))
+        assert not (await axi.rreg(STATUS) & 1), "no frame of this band is left for the next"
+
+    while any(s < count for s in sent):
+        b = rng.choice([b for b in range(nb) if sent[b] < count])
+        await turn(b, rng.choice([1, 17, HOP // 2, HOP, HOP + 3, 120]))
+    for b in range(nb):
+        want = m.channelize(streams[b][0][:count], streams[b][1][:count], N, HOP, coeffs, KEEP)
+        assert len(got[b]) == len(want) == frames, (b, len(got[b]))
+        for f, (g, w) in enumerate(zip(got[b], want)):
+            assert np.array_equal(g.view(np.uint32), w.view(np.uint32)), f"band {b} frame {f} differs from the model"
+
+    # band 1 starts again; bands 0 and 2 go on with more samples
+    await axi.wreg(BAND, 1)
+    await axi.wreg(CONTROL, 2)
+    await ClockCycles(dut.aclk, 4)
+    streams = [more[0], band(N + HOP, seed=77), more[2]]
+    sent, got = [count, 0, count], [[] for _ in range(nb)]
+    ends = [count + 2 * HOP, N + HOP, count + 2 * HOP]
+    while any(s < e for s, e in zip(sent, ends)):
+        b = rng.choice([b for b in range(nb) if sent[b] < ends[b]])
+        n = min(rng.choice([HOP // 2, HOP, 200]), ends[b] - sent[b])
+        re, im = streams[b]
+        await axi.wreg(BAND, b)
+        k = frames_due(sent[b], n, HOP)
+        await write_samples(axi, re[sent[b]:sent[b] + n], im[sent[b]:sent[b] + n])
+        sent[b] += n
+        for _ in range(k):
+            got[b].append(await read_frame(axi))
+    for b in range(nb):
+        want = m.channelize(*streams[b][:2], N, HOP, coeffs, KEEP) if b == 1 else \
+            m.channelize(*more[b], N, HOP, coeffs, KEEP)[frames:]
+        assert len(got[b]) == len(want), (b, len(got[b]), len(want))
+        for f, (g, w) in enumerate(zip(got[b], want)):
+            assert np.array_equal(g.view(np.uint32), w.view(np.uint32)), f"after the reset: band {b} frame {f} differs"

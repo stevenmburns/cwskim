@@ -33,6 +33,8 @@ async def start(dut, window: np.ndarray, hop: int = HOP) -> None:
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     dut.rst.value = 1
     dut.s_valid.value = 0
+    dut.band.value = 0                                             # one band (BANDS = 1)
+    dut.band_rst.value = 0
     dut.s_re.value = 0
     dut.s_im.value = 0
     dut.hop.value = hop
