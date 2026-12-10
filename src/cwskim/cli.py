@@ -84,8 +84,9 @@ def _paced(blocks, fs: float):
 
 
 def _channel_table(rows: list[list]) -> str:
-    """Rows as made by web.channel_rows: freq kHz, WPM, SNR, call, text."""
-    return "\n".join(f"{f:9.1f} {wpm:3.0f} WPM {snr:3.0f} dB  {text}" for f, wpm, snr, _, text in rows)
+    """Rows as made by web.channel_rows: freq kHz, WPM, SNR, call, text, Farnsworth WPM (shown as 15/10 WPM)."""
+    return "\n".join(f"{f:9.1f} {f'{wpm:.0f}/{eff}' if eff else f'{wpm:.0f}':>5} WPM {snr:3.0f} dB  {text}"
+                     for f, wpm, snr, _, text, eff in rows)
 
 
 def cmd_demo(a: argparse.Namespace) -> None:

@@ -20,7 +20,9 @@ default). The steps:
    dits is inside a character. Longer gaps fall into two groups, character
    gaps and word gaps (3 and 7 dits by the book, stretched by many senders),
    split the same way as the marks; the boundary between them ends words.
-   Characters come from the Morse table.
+   Characters come from the Morse table. The two groups also give the
+   effective (Farnsworth) speed: characters sent at one speed, spaced out
+   to a slower one, as in code practice.
 
 All of it runs on blocks of frames, so a channel costs a few array operations
 per block plus a little Python per mark.
@@ -43,6 +45,8 @@ FLOOR = 0.15                    # ...but not below this fraction of the six-seco
 FLOOR_NOISE = 8.0               # nor below 45% of it unless that is over this many times the noise
 OVER_S = 1.0                    # silence that ends an over: the next one may be another station
 OVER_MARKS = 8                  # marks of a new over that set its speed before it is decoded
+SPACED_RUN = 6                  # this many one-letter words in a row: the sender spaced the letters out,
+SPACED_SHORTER = 0.85           # if their gaps (the median) are under this fraction of the word gaps so far
 
 
 def thresholds(local: np.ndarray, noise: float) -> tuple[np.ndarray, np.ndarray]:
@@ -57,6 +61,8 @@ class _Reported:
     """What a decoder reports, from its state: shared by CwDecoder and the C++ one, so both report the same."""
     fr: float
     dit: float
+    char_gap: float
+    word_gap: float
     sig: float
     noise: float
     frame: int
@@ -65,6 +71,14 @@ class _Reported:
     @property
     def wpm(self) -> float:
         return self.fr * 1.2 / self.dit
+
+    @property
+    def effective_wpm(self) -> float:
+        """Words per minute counting the spacing: PARIS is 31 dits of characters and 4 character gaps and a
+        word gap, 3 and 7 dits by the book, so at standard spacing this is the character speed (wpm). With
+        the gaps stretched (Farnsworth) it is slower: W1AW's 10 WPM practice sends 15 WPM characters with
+        7-dit character gaps and 16-dit word gaps."""
+        return self.wpm * 50 / (31 + 4 * self.char_gap + self.word_gap)
 
     @property
     def snr_db(self) -> float:
@@ -104,6 +118,9 @@ class CwDecoder(_Reported):
         self.marks: collections.deque[float] = collections.deque(maxlen=40)
         self.gaps: collections.deque[float] = collections.deque(maxlen=40)   # gaps over 2 dits, in dits
         self.word_dits = 5.0          # a gap this long (in dits) ends a word
+        self.char_gap = 3.0           # the sender's character and word gaps, in dits (the two groups' means)
+        self.word_gap = 7.0
+        self.spaced = 0               # word gaps in a row: one-letter words
         self.frame = 0                # frames seen
         self.last_mark = -10 ** 9     # frame of the last key-down
         self.sig = 0.0
@@ -258,6 +275,7 @@ class CwDecoder(_Reported):
             self.flushed = False
             self.gaps.append(length / self.dit)
             self._update_spacing()
+            self._count_spaced(length < 25 * self.dit)
             return []
         self.pending.append([state, length])
         return self._drain()
@@ -292,7 +310,9 @@ class CwDecoder(_Reported):
             return []
         self.gaps.append(length / self.dit)
         self._update_spacing()
-        if length < self.word_dits * self.dit:
+        word = length >= self.word_dits * self.dit
+        self._count_spaced(word and length < 25 * self.dit)   # not a pause between overs
+        if not word:
             return [self._end_char()]
         return [self._end_char(), " "]
 
@@ -310,11 +330,37 @@ class CwDecoder(_Reported):
             return
         if word / char >= 1.8:
             target = _clip(min(math.sqrt(char * word), 1.75 * char), 4.0, 14.0)
+            self.char_gap, self.word_gap = char, word
         elif char > 5.5:                          # one group, all stretched: letters spaced out
             target = _clip(1.6 * char, 5.0, 14.0)
         else:
             target = 5.0
         self.word_dits = 0.7 * self.word_dits + 0.3 * target
+
+    def _count_spaced(self, word: bool) -> None:
+        """A sender can change its spacing at once: W1AW's code practice goes from 13 to 10 WPM by
+        stretching the gaps (character gaps from 4 dits to 7, word gaps from 10 to 16), and the
+        recent gaps, mostly the old ones, kept the boundary at 6.4 dits for half a minute: every
+        letter a word ("A T T E N D A N C E"). Text doesn't have SPACED_RUN one-letter words in a
+        row, so then the gaps are the new character gaps: start the spacing again from them. But
+        only if they are shorter than the word gaps so far, a new group between the two: some
+        operators pause a full word gap between the letters of their call (N9QF: "N 9 Q F"),
+        and those are word gaps."""
+        self.spaced = self.spaced + 1 if word else 0
+        if self.spaced < SPACED_RUN:
+            return
+        self.spaced = 0
+        recent = list(self.gaps)[-SPACED_RUN:]
+        mid = sorted(recent)
+        if (mid[SPACED_RUN // 2 - 1] + mid[SPACED_RUN // 2]) / 2 >= SPACED_SHORTER * self.word_gap:
+            return
+        logs = 0.0
+        for x in recent:              # summed in order, as the C++ does (sum() compensates)
+            logs += math.log(x)
+        char = math.exp(logs / len(recent))
+        self.gaps = collections.deque(recent, maxlen=self.gaps.maxlen)
+        self.word_dits = _clip(1.75 * char, 5.0, 14.0)
+        self.char_gap, self.word_gap = char, 7 / 3 * char
 
     def _end_char(self) -> str:
         if not self.symbol:

@@ -1,4 +1,5 @@
 import calendar
+import re
 import struct
 
 import numpy as np
@@ -6,7 +7,7 @@ import pytest
 
 from cwskim import morse, sources, synth
 from cwskim.channelizer import Stft
-from cwskim.decoder import CwDecoder
+from cwskim.decoder import SPACED_RUN, CwDecoder
 from cwskim.evaluate import best_window_cer, edit_distance
 from cwskim.spotter import CallTracker, Spot, SpotFilter, is_call, is_joined_call
 
@@ -381,6 +382,50 @@ def test_farnsworth_spacing_keeps_words_together():
     assert W1AW_TEXT in " ".join(out.split())
 
 
+def w1aw_slowing_down(fr: float = 200.0) -> np.ndarray:
+    """W1AW's practice going from 13 WPM to 10 WPM: 15 WPM characters throughout, the gaps
+    stretched from 4.2 and 10 dits to 6.8 and 16 (measured on 7 Dec 2026), with no pause."""
+    unit = morse.unit_seconds(15) * fr
+    fast = shaped_envelope(W1AW_TEXT + " " + W1AW_TEXT, 15, char_gap=4.2, word_gap=10, seed=1)
+    slow = shaped_envelope(W1AW_TEXT, 15, char_gap=6.8, word_gap=16, seed=2)
+    return np.concatenate([fast[:-int(12 * unit)], slow])
+
+
+def test_a_sudden_change_to_wider_spacing_is_followed_within_a_few_letters():
+    # the boundary between character and word gaps stayed at 6.4 dits for half a minute after
+    # W1AW stretched its character gaps to 7: "A T T E N D A N C E R E C O R D E D I N 2 0 1 9"
+    out = " ".join(decode(w1aw_slowing_down()).split())
+    slow = out.split("NOW 10 WPM ", 2)[2]          # after the two sentences at 13 WPM
+    assert "HAMS CROSSED LAKE SUPERIOR FOR PARKS ON THE AIR = QST DE W1AW = NOW 10 WPM" in slow
+    assert max(len(run) for run in re.findall(r"(?:\b\w\b ?)+", out)) <= 2 * SPACED_RUN
+
+
+def test_a_call_sent_letter_by_letter_does_not_reset_the_spacing():
+    # 14068.9 N9QF sends "N 9 Q F", full word gaps between the letters: six one-letter words
+    # in a row, but word gaps, not a sender spacing out its characters ("NQPOTA IE N 9 Q F")
+    text = "CQ POTA DE N E N 9 Q F CQ POTA DE N 9 Q F CQ POTA DE N 9 Q F K"
+    assert " ".join(decode(shaped_envelope(text, 23, word_gap=8)).split()) == text
+
+
+def test_the_effective_speed_follows_the_spacing():
+    env = w1aw_slowing_down()
+    d = CwDecoder(200.0)
+    speeds = []
+    for i in range(0, len(env), 20):
+        d.feed(env[i:i + 20], noise_rms=1.0)
+        speeds.append((d.wpm, d.effective_wpm))
+    wpm, eff = speeds[len(speeds) * 2 // 5]      # well into the 13 WPM text
+    assert 14 < wpm < 16 and 12 < eff < 14
+    wpm, eff = speeds[-1]
+    assert 14 < wpm < 16 and 9 < eff < 11
+    # at standard spacing, the effective speed is the character speed
+    d = CwDecoder(200.0)
+    env = shaped_envelope(W1AW_TEXT, 22)
+    for i in range(0, len(env), 20):
+        d.feed(env[i:i + 20], noise_rms=1.0)
+    assert abs(d.effective_wpm - d.wpm) < 1.5
+
+
 def test_flutter_on_a_strong_signal_loses_no_elements():
     # 50 dB, element levels jumping up to 14 dB apart
     out = decode(shaped_envelope(W1AW_TEXT + " " + W1AW_TEXT, 18, flutter_db=7.0, seed=3))
@@ -725,7 +770,8 @@ def test_c_decoder_matches_the_python_one():
         iq = synth.render(stations, fs, 30.0, seed=seed)
         return 40 * np.abs(iq.reshape(-1, fs // int(fr)).mean(axis=1)).astype(np.float32)
 
-    names = ("dit", "word_dits", "frame", "last_mark", "sig", "valid", "state", "run", "symbol", "snr_db", "wpm")
+    names = ("dit", "word_dits", "char_gap", "word_gap", "effective_wpm", "frame", "last_mark", "sig", "valid", "state",
+             "run", "symbol", "snr_db", "wpm")
     for seed, (w1, w2), snr in ((1, (32, 15), 20.0), (2, (12, 30), 8.0), (3, (25, 18), 4.0), (4, (40, 20), 2.0)):
         st = [synth.Station(call="K1ABC", offset_hz=0.0, wpm=w1, snr_db=snr, text="CQ CQ DE K1ABC K1ABC K",
                             start_s=0.5, gap_s=30),
@@ -812,7 +858,7 @@ def test_decoder_accel_matches_numpy():
                 decoder.accel = use
                 d = decoder.CwDecoder(fr)
                 text = "".join(d.feed(amp[i:i + 97], noise_rms) for i in range(0, len(amp), 97))
-                got.append((text, d.dit, d.word_dits, d.frame, d.last_mark, d.sig, d.valid, d.state, d.run))
+                got.append((text, d.dit, d.word_dits, d.char_gap, d.word_gap, d.frame, d.last_mark, d.sig, d.valid, d.state, d.run))
         finally:
             decoder.accel = accel
         assert got[0] == got[1]

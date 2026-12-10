@@ -352,6 +352,8 @@ public:
     double fr() const { return s_.fr; }
     double dit() const { return s_.dit; }
     double word_dits() const { return s_.word_dits; }
+    double char_gap() const { return s_.char_gap; }
+    double word_gap() const { return s_.word_gap; }
     long long frame() const { return s_.frame; }
     long long last_mark() const { return s_.last_mark; }
     double sig() const { return s_.sig; }
@@ -376,6 +378,8 @@ private:
         std::string symbol;
         std::deque<double> marks, gaps;                  // at most 40 each
         double word_dits = 5.0;
+        double char_gap = 3.0, word_gap = 7.0;          // the sender's gaps, in dits
+        int spaced = 0;                                  // word gaps in a row
         long long frame = 0, last_mark = -1000000000LL;
         double sig = 0.0, noise = 0.0;
         bool valid = false;
@@ -387,6 +391,8 @@ private:
         d.push_back(v);
         if (d.size() > 40) d.pop_front();
     }
+    static constexpr long spaced_run = 6;                // decoder.SPACED_RUN
+    static constexpr double spaced_shorter = 0.85;       // decoder.SPACED_SHORTER
     static double clip(double x, double lo, double hi) { return std::min(std::max(x, lo), hi); }
     static int pyround(double x) { return static_cast<int>(std::nearbyint(x)); }   // ties to even, as round()
 
@@ -436,6 +442,7 @@ private:
             s.flushed = false;
             push40(s.gaps, static_cast<double>(length) / s.dit);
             update_spacing(s);
+            count_spaced(s, static_cast<double>(length) < 25 * s.dit);
             return;
         }
         s.pending.push_back({state, length});
@@ -480,8 +487,28 @@ private:
         if (len < 2 * s.dit) return;
         push40(s.gaps, len / s.dit);
         update_spacing(s);
+        const bool word = len >= s.word_dits * s.dit;
+        count_spaced(s, word && len < 25 * s.dit);
         out += end_char(s);
-        if (len >= s.word_dits * s.dit) out += " ";
+        if (word) out += " ";
+    }
+    // CwDecoder._count_spaced
+    static void count_spaced(State& s, bool word)
+    {
+        s.spaced = word ? s.spaced + 1 : 0;
+        if (s.spaced < spaced_run) return;
+        s.spaced = 0;
+        std::deque<double> recent(s.gaps.end() - spaced_run, s.gaps.end());
+        std::vector<double> mid(recent.begin(), recent.end());
+        std::sort(mid.begin(), mid.end());
+        if ((mid[spaced_run / 2 - 1] + mid[spaced_run / 2]) / 2 >= spaced_shorter * s.word_gap) return;
+        double logs = 0.0;
+        for (const double x : recent) logs += std::log(x);
+        const double ch = std::exp(logs / static_cast<double>(recent.size()));
+        s.gaps = std::move(recent);
+        s.word_dits = clip(1.75 * ch, 5.0, 14.0);
+        s.char_gap = ch;
+        s.word_gap = 7.0 / 3.0 * ch;
     }
     void update_spacing(State& s)
     {
@@ -493,7 +520,11 @@ private:
         (void)gm;
         if (!split) return;
         double target;
-        if (word / ch >= 1.8) target = clip(std::min(std::sqrt(ch * word), 1.75 * ch), 4.0, 14.0);
+        if (word / ch >= 1.8) {
+            target = clip(std::min(std::sqrt(ch * word), 1.75 * ch), 4.0, 14.0);
+            s.char_gap = ch;
+            s.word_gap = word;
+        }
         else if (ch > 5.5) target = clip(1.6 * ch, 5.0, 14.0);
         else target = 5.0;
         s.word_dits = 0.7 * s.word_dits + 0.3 * target;
@@ -1172,6 +1203,8 @@ PYBIND11_MODULE(_accel, m) {
         .def_property_readonly("fr", &CwCore::fr)
         .def_property_readonly("dit", &CwCore::dit)
         .def_property_readonly("word_dits", &CwCore::word_dits)
+        .def_property_readonly("char_gap", &CwCore::char_gap)
+        .def_property_readonly("word_gap", &CwCore::word_gap)
         .def_property_readonly("frame", &CwCore::frame)
         .def_property_readonly("last_mark", &CwCore::last_mark)
         .def_property_readonly("sig", &CwCore::sig)
