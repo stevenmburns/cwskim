@@ -369,6 +369,10 @@ class HL2Source:
         parts: list[np.ndarray] = []
         have, last_seq, sent, t0 = 0, -1, 0, time.monotonic()
         room = -(-self.block // per_packet) * per_packet             # whole packets, at least a block
+        # receive_iq_into fills a block allocated once, a row per receiver (receive_iq, in an older build of the
+        # extension, allocates an array a call, and the blocks are cut out of them)
+        into = hasattr(accel, "receive_iq_into")
+        buf = np.empty((self.nrx, room), dtype=np.complex64) if into else None
         # With several receivers the radio sends thousands of packets a second, and a few hundred milliseconds
         # without a core fill the socket's buffer (4 MB at most, net.core.rmem_max): busy skimmer workers did that
         # on a 4-core board, losing 2% of the packets at five bands. Real-time priority for this thread alone (it
@@ -382,22 +386,34 @@ class HL2Source:
             while sent < now * TX_PACKETS_PER_S:
                 self._send()
                 sent += 1
-            x, lost, gaps, last_seq, _ = accel.receive_iq(self.sock.fileno(), self.nrx, room - have, 0.002, last_seq)
+            if into:
+                n, lost, gaps, last_seq, _ = accel.receive_iq_into(self.sock.fileno(), buf, have, 0.002, last_seq)
+            else:
+                x, lost, gaps, last_seq, _ = accel.receive_iq(self.sock.fileno(), self.nrx, room - have, 0.002,
+                                                              last_seq)
+                n = len(x)
+                if n:
+                    parts.append(x)
             self.lost_packets += lost
             self.dropped += gaps
-            if len(x):
+            if n:
                 if self.first_time is None:
-                    self.first_time = time.time() - len(x) / self.rate
-                parts.append(x)
-                have += len(x)
-            if have >= self.block:
-                x = np.concatenate(parts) if len(parts) > 1 else parts[0]
-                parts, have = [], 0
+                    self.first_time = time.time() - n / self.rate
+                have += n
+            if have >= self.block or room - have < per_packet:
+                if into:
+                    blocks = [buf[k, :have] for k in range(self.nrx)]     # each receiver's row: contiguous
+                    buf = np.empty((self.nrx, room), dtype=np.complex64)   # the next block's own
+                else:
+                    x = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                    parts = []
+                    blocks = [np.ascontiguousarray(x[:, k]) for k in range(self.nrx)]
                 try:
-                    self.q.put_nowait([np.ascontiguousarray(x[:, k]) for k in range(self.nrx)])
+                    self.q.put_nowait(blocks)
                 except queue.Full:
                     self.dropped += 1
-                    self.lost_packets += len(x) // per_packet
+                    self.lost_packets += have // per_packet
+                have = 0
 
     def __iter__(self) -> Iterator[list[np.ndarray]]:
         while not self._stop.is_set():

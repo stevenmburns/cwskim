@@ -70,3 +70,42 @@ def test_live_path_against_fake_radio(tmp_path):
 
 def struct_freq(b: bytes) -> int:
     return int.from_bytes(b, "big")
+
+
+def test_receive_iq_into_matches_receive_iq():
+    """The two C++ receive loops on the same packets (5 receivers, a gap in the sequence numbers, a stray packet):
+    the same samples, a row per receiver, and the same losses."""
+    import numpy as np
+
+    from cwskim.accel import accel
+    from cwskim.fakeradio import pack_packets
+    if accel is None or not hasattr(accel, "receive_iq_into"):
+        pytest.skip("cwskim._accel is not built, or not on Linux")
+    nrx, per_packet = 5, 2 * (504 // (6 * 5 + 2))
+    rng = np.random.default_rng(4)
+    iq = (0.3 * (rng.standard_normal((40 * per_packet, nrx)) + 1j * rng.standard_normal((40 * per_packet, nrx))))
+    pkts = pack_packets(iq.astype(np.complex64), 100)
+    del pkts[17:20]                                       # three lost: one gap
+    pkts.insert(5, b"not a packet")
+    results = []
+    for into in (False, True):
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        rx.bind(("127.0.0.1", 0))
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for p in pkts:
+            tx.sendto(p, rx.getsockname())
+        time.sleep(0.05)
+        if into:
+            out = np.zeros((nrx, 64 * per_packet), np.complex64)
+            n, lost, gaps, last, packets = accel.receive_iq_into(rx.fileno(), out, 3, 0.05, 99)
+            x = out[:, 3:3 + n].T
+            assert not out[:, :3].any() and not out[:, 3 + n:].any()   # only its own columns
+        else:
+            x, lost, gaps, last, packets = accel.receive_iq(rx.fileno(), nrx, 64 * per_packet, 0.05, 99)
+        rx.close()
+        tx.close()
+        results.append((np.asarray(x), lost, gaps, last, packets))
+    (a, *ra), (b, *rb) = results
+    assert ra == rb == [3, 1, 139, 37]
+    assert a.shape == b.shape == (37 * per_packet, nrx) and np.array_equal(a, b)
