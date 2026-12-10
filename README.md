@@ -182,9 +182,16 @@ board) every frame agrees to a few millionths of its peak, the noise floor is
 of where they do on the CPU. The 328 s 20 m recording of 2026-12-07 20:47Z
 gave the same seven spots both ways; one opened a bin over and a minute later,
 at a lower SNR. The band took 330 s of CPU, against 410 s with the FFT on the
-CPU: the fabric saves about a quarter of a core a band. Of what is left in the
-fabric's path, 11% of a core, half is the processor's side of the 6 DMA copies
-a frame, each with its own interrupt; chaining them is the next step.
+CPU: the fabric saves about a quarter of a core a band.
+
+Since then each frame's DMA copies run as one chain with one interrupt, and
+the frames go straight into the skimmer's history, so the fabric's path takes
+about 7% of a core against 28% for the C++ FFT. With the decoders in C++ too,
+the board keeps up with a live 192 ksps band (that recording, played to it by
+`cwskim replay` on another computer) with room to spare: the band's worker
+takes about 42% of one of its four cores, and the main process, receiving the
+radio's packets and handing them over, about 35% of another. `file` skims the
+recording in 142 s.
 
 ## Files
 
