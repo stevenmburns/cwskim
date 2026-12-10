@@ -136,7 +136,12 @@ class CwDecoder:
     def _copy(self) -> "CwDecoder":
         keep = self._snap, self._blocks, self._held
         self._snap, self._blocks, self._held = None, [], []
-        c = copy.deepcopy(self)
+        # A shallow copy with its own containers: the arrays are only ever replaced, never changed in place, and
+        # copy.deepcopy's walk took 6% of a 192k band's time on the board (quiet channels copy every 2 s).
+        c = copy.copy(self)
+        c.pending = [list(r) for r in self.pending]
+        c.marks = collections.deque(self.marks, maxlen=self.marks.maxlen)
+        c.gaps = collections.deque(self.gaps, maxlen=self.gaps.maxlen)
         self._snap, self._blocks, self._held = keep
         return c
 
