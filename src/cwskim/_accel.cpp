@@ -484,14 +484,16 @@ public:
     int n() const { return n_; }
     long long frames() const { return frames_; }
 
-    // Where process() spent its time, in seconds: wall time of converting the samples, copying them in, waiting for
-    // each frame, copying its powers out and scaling them; and the thread's CPU time over the copies (the rest is
-    // computation, all CPU).
+    // Where process() spent its time, in seconds: wall time of converting the samples, waiting for each frame, the
+    // DMA chains (a frame's powers out and the next samples in), and handing each frame on (scaling it into an array
+    // or the ring); the thread's CPU time over the chains (the rest is computation, all CPU); and the counts of
+    // copies and chains.
     py::dict timing() const
     {
         py::dict d;
         for (int i = 0; i < NT; ++i) d[TNames[i]] = t_[i];
         d["copies"] = copies_;
+        d["chains"] = chains_;
         d["copy_cpu"] = copy_cpu_;
         return d;
     }
@@ -544,55 +546,100 @@ private:
     // Streams m samples through the channelizer, handing each frame's powers (in the DMA buffer) to sink.
     template <class Sink> void run(const cf* x, long long m, Sink sink)
     {
-        {
-            const float lim = static_cast<float>((1 << 17) - 1);
-            long long at = 0;
-            while (at < m) {
-                // the samples up to the one that makes the next frame due, at most what the buffer holds
-                const long long take = std::min({m - at, due_ - sent_, static_cast<long long>(SampleWords / 2)});
-                double t0 = now();
-                const float* xf = reinterpret_cast<const float*>(x + at);
-                for (long long i = 0; i < 2 * take; ++i)             // re, im, re, im ...
-                    buf_[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
-                double t1 = now();
-                t_[TConvert] += t1 - t0;
-                for (uint32_t done = 0, bytes = static_cast<uint32_t>(take * 8); done < bytes; done += MaxCopy)
-                    copy(BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done));
+        // Each DMA chain reads the frame that is due, if one is, and then sends the samples up to the next one: one
+        // interrupt a frame. A frame still due when the samples run out is read on its own, so each call returns the
+        // frames its samples complete.
+        const float lim = static_cast<float>((1 << 17) - 1);
+        long long at = 0;
+        bool due = false;                                // a frame is complete in the fabric and not yet read
+        while (at < m) {
+            // the samples up to the one that makes the next frame due, at most what the buffer holds
+            const long long take = std::min({m - at, due_ - sent_, static_cast<long long>(SampleWords / 2)});
+            double t0 = now();
+            const float* xf = reinterpret_cast<const float*>(x + at);
+            for (long long i = 0; i < 2 * take; ++i)             // re, im, re, im ...
+                buf_[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
+            double t1 = now();
+            t_[TConvert] += t1 - t0;
+            xfers_.clear();
+            if (due) {
+                wait_ready();
                 t0 = now();
-                t_[TIn] += t0 - t1;
-                at += take;
-                sent_ += take;
-                if (sent_ < due_) continue;
-                // a frame is due: wait for it and read it out
-                for (int spin = 0; !(w_[RegStatus] & StatusReady); ++spin)
-                    if (spin > 1000000) throw std::runtime_error("the channelizer's frame never became ready");
-                t1 = now();
-                t_[TWait] += t1 - t0;
-                for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 4; done < bytes; done += MaxCopy)
-                    copy(WinPowers, BufPhys + PowerOffset + done, std::min(MaxCopy, bytes - done));
-                t0 = now();
-                t_[TOut] += t0 - t1;
-                if (w_[RegStatus] & StatusUnderflow) throw std::runtime_error("a power read found the channelizer empty");
-                sink(reinterpret_cast<const float*>(buf_ + PowerOffset / 4));
-                t_[TScale] += now() - t0;
+                t_[TWait] += t0 - t1;
+                t1 = t0;
+                add_powers();
+            }
+            for (uint32_t done = 0, bytes = static_cast<uint32_t>(take * 8); done < bytes; done += MaxCopy)
+                xfers_.push_back({BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done)});
+            chain();
+            t0 = now();
+            t_[TDma] += t0 - t1;
+            if (due) {
+                read_frame(sink);
+                t_[TSink] += now() - t0;
+                due = false;
+            }
+            at += take;
+            sent_ += take;
+            if (sent_ == due_) {
+                due = true;
                 due_ += hop_;
-                ++frames_;
             }
         }
+        if (due) {
+            double t0 = now();
+            wait_ready();
+            double t1 = now();
+            t_[TWait] += t1 - t0;
+            xfers_.clear();
+            add_powers();
+            chain();
+            t0 = now();
+            t_[TDma] += t0 - t1;
+            read_frame(sink);
+            t_[TSink] += now() - t0;
+        }
+    }
+    void wait_ready()
+    {
+        for (int spin = 0; !(w_[RegStatus] & StatusReady); ++spin)
+            if (spin > 1000000) throw std::runtime_error("the channelizer's frame never became ready");
+    }
+    void add_powers()
+    {
+        for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 4; done < bytes; done += MaxCopy)
+            xfers_.push_back({WinPowers, BufPhys + PowerOffset + done, std::min(MaxCopy, bytes - done)});
+    }
+    template <class Sink> void read_frame(Sink& sink)
+    {
+        if (w_[RegStatus] & StatusUnderflow) throw std::runtime_error("a power read found the channelizer empty");
+        sink(reinterpret_cast<const float*>(buf_ + PowerOffset / 4));
+        ++frames_;
     }
     static constexpr unsigned RegControl = 0x2000 / 4, RegHop = 0x2004 / 4, RegWinAddr = 0x2008 / 4,
                               RegWinData = 0x200C / 4, RegStatus = 0x2010 / 4, RegParams = 0x2018 / 4;
     static constexpr uint32_t StatusReady = 1, StatusUnderflow = 2;
     static constexpr uint32_t WinSamples = 0x60020000u, WinPowers = 0x60021000u;
     static constexpr uint32_t BufPhys = 0x88000000u;     // udmabuf-ddr-c0
-    static constexpr size_t BufBytes = 1u << 20;         // samples in the first half, a frame of powers in the second
+    static constexpr size_t BufBytes = 1u << 20;         // samples in the first half; a frame of powers, then descriptors
     static constexpr uint32_t PowerOffset = 1u << 19;
     static constexpr size_t SampleWords = PowerOffset / 4;
-    static constexpr uint32_t MaxCopy = 4096;            // the DMA controller's largest copy, as Apps/common uses it
+    static constexpr uint32_t DescOffset = 3u << 18;     // the chains' external descriptors, after the powers
+    static constexpr size_t MaxDescs = (BufBytes - DescOffset) / 32;
+    // The largest copy into or out of the channelizer: each of its windows is 4 KB, and an incrementing copy that ran
+    // past one would reach the next.
+    static constexpr uint32_t MaxCopy = 4096;
     // CoreAXI4DMAController (Board/Peripherals.md, Apps/common/dma_controller.hpp in PolarFire-Discovery)
     static constexpr unsigned DmaStart = 0x04 / 4, DmaIntStatus = 0x10 / 4, DmaIntMask = 0x14 / 4, DmaIntClear = 0x18 / 4,
                               DmaDesc0 = 0x60 / 4;
-    static constexpr uint32_t DmaArmed = (1u << 15) | (1u << 14) | (1u << 13) | (1u << 12) | (1u << 2) | 1u;
+    // A descriptor's configuration: DESCRIPTOR_VALID, DEST_DATA_READY, SOURCE_DATA_VALID, and incrementing destination
+    // and source; INTR_ON_PROCESS for the last of a chain (the controller interrupts at a chain's end anyway), CHAIN and
+    // EXT_DESC_NEXT for the others (the next is an external descriptor, in DDR, in the same format).
+    static constexpr uint32_t DmaCopy = (1u << 15) | (1u << 14) | (1u << 13) | (1u << 2) | 1u;
+    static constexpr uint32_t DmaLast = 1u << 12, DmaChainExt = (1u << 11) | (1u << 10);
+    struct Xfer {
+        uint32_t src, dst, bytes;
+    };
 
     static std::string uio(const char* name)
     {
@@ -622,24 +669,38 @@ private:
         return p;
     }
 
-    // One copy on descriptor 0, waiting for its interrupt (UIO: write 1 to re-enable, read the count).
-    void copy(uint32_t src, uint32_t dst, uint32_t bytes)
+    // Runs xfers_ as one chain: the first on internal descriptor 0, the rest on external descriptors in the buffer, each
+    // pointing to the next; then waits for the chain's one interrupt (UIO: poll, then read the count).
+    void chain()
     {
+        const size_t k = xfers_.size();
+        if (!k) return;
+        if (k - 1 > MaxDescs) throw std::runtime_error("too many copies for one DMA chain");
         const double c0 = cpu();
-        ++copies_;
-        io_fence();                                      // the samples' stores reach memory before the copy starts
+        copies_ += static_cast<long long>(k);
+        ++chains_;
+        volatile uint32_t* ext = buf_ + DescOffset / 4;
+        for (size_t i = 1; i < k; ++i) {                // external descriptor i - 1 holds copy i
+            volatile uint32_t* e = ext + (i - 1) * 8;
+            e[1] = xfers_[i].bytes;
+            e[2] = xfers_[i].src;
+            e[3] = xfers_[i].dst;
+            e[4] = i + 1 < k ? BufPhys + DescOffset + static_cast<uint32_t>(i) * 32 : 0;
+            e[0] = DmaCopy | (i + 1 < k ? DmaChainExt : DmaLast);
+        }
+        io_fence();                                      // the samples and descriptors reach memory before the copy starts
         volatile uint32_t* d = dma_ + DmaDesc0;
-        d[1] = bytes;
-        d[2] = src;
-        d[3] = dst;
-        d[4] = 0;
-        d[0] = DmaArmed;
+        d[1] = xfers_[0].bytes;
+        d[2] = xfers_[0].src;
+        d[3] = xfers_[0].dst;
+        d[4] = k > 1 ? BufPhys + DescOffset : 0;
+        d[0] = DmaCopy | (k > 1 ? DmaChainExt : DmaLast);
         dma_[DmaStart] = 1;
         pollfd p{dma_fd_, POLLIN, 0};
         uint32_t events;
         const bool done = ::poll(&p, 1, 2000) > 0 && ::read(dma_fd_, &events, 4) == 4;
         const uint32_t err = dma_[DmaIntStatus] & 0xE;
-        if (!done && !err) throw std::runtime_error("the DMA controller did not finish a copy within 2 s");
+        if (!done && !err) throw std::runtime_error("the DMA controller did not finish a chain of copies within 2 s");
         if (err) {
             dma_[DmaIntClear] = err;
             throw std::runtime_error("the DMA controller reported an error copying to or from the channelizer");
@@ -647,7 +708,6 @@ private:
         io_fence();                                      // and the powers are read after it finished
         copy_cpu_ += cpu() - c0;
     }
-
     // A sample's part as the channelizer takes it: rounded to the nearest integer, ties away from zero, and clipped
     // to IN_W (18) bits. On RISC-V one conversion rounds that way (rmm) and saturates; clipping the integer after it
     // gives the same as clipping the float before, without the float compares and the branch on the sign.
@@ -694,8 +754,10 @@ private:
     volatile uint32_t* dma_ = nullptr;
     uint32_t* buf_ = nullptr;
     long long sent_ = 0, frames_ = 0;
-    enum { TConvert, TIn, TWait, TOut, TScale, NT };
-    static constexpr const char* TNames[NT] = {"convert", "copy_in", "wait", "copy_out", "scale"};
+    enum { TConvert, TWait, TDma, TSink, NT };
+    static constexpr const char* TNames[NT] = {"convert", "wait", "dma", "sink"};
+    std::vector<Xfer> xfers_;
+    long long chains_ = 0;
     double t_[NT] = {};
     double copy_cpu_ = 0;
     long long copies_ = 0;
