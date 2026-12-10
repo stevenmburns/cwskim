@@ -707,6 +707,60 @@ def test_stft_accel_matches_numpy():
         assert np.abs(got - ref).max() <= 1e-6 * ref.max()
 
 
+def test_c_decoder_matches_the_python_one():
+    """CwDecoder in C++ (accel.CwCore) against the Python class with the same C++ helpers: the same text and state
+    after every block of uneven size, on overs that change speed (so the over is decoded again) and down to 2 dB.
+    Every case has to decode something: a comparison of two silences would show nothing."""
+    from cwskim import decoder, synth
+    from cwskim.accel import accel
+    if accel is None or not hasattr(accel, "CwCore"):
+        pytest.skip("cwskim._accel is not built")
+
+    class PyDecoder(decoder.CwDecoder):          # the Python implementation (CwDecoder() itself gives the C++ one)
+        pass
+
+    fr, fs = 200.0, 8000
+
+    def amp_of(stations, seed):
+        iq = synth.render(stations, fs, 30.0, seed=seed)
+        return 40 * np.abs(iq.reshape(-1, fs // int(fr)).mean(axis=1)).astype(np.float32)
+
+    names = ("dit", "word_dits", "frame", "last_mark", "sig", "valid", "state", "run", "symbol", "snr_db", "wpm")
+    for seed, (w1, w2), snr in ((1, (32, 15), 20.0), (2, (12, 30), 8.0), (3, (25, 18), 4.0), (4, (40, 20), 2.0)):
+        st = [synth.Station(call="K1ABC", offset_hz=0.0, wpm=w1, snr_db=snr, text="CQ CQ DE K1ABC K1ABC K",
+                            start_s=0.5, gap_s=30),
+              synth.Station(call="W9XYZ", offset_hz=0.0, wpm=w2, snr_db=snr, text="K1ABC DE W9XYZ 5NN TU",
+                            start_s=12.0, gap_s=30)]
+        amp = amp_of(st, seed)
+        noise_rms = float(np.median(amp_of([], seed))) / decoder.RAYLEIGH_MEAN
+        c, py = decoder.CwDecoder(fr), PyDecoder(fr)
+        assert type(c).__name__ == "_CwDecoderC" and type(py) is PyDecoder
+        text, at = "", 0
+        for n in np.random.default_rng(seed).integers(1, 60, size=600):
+            got = c.feed(amp[at:at + n], noise_rms)
+            assert got == py.feed(amp[at:at + n], noise_rms)
+            assert all(getattr(c, k) == getattr(py, k) for k in names)
+            text, at = text + got, at + n
+        assert len(text.split()) >= 4, text            # decoded something (garbled at low SNR is fine)
+
+
+def test_keystate_percentile_matches_a_full_sort():
+    """KeyState's 95th percentile, kept by merging each block into a sorted window, is the full sort's every block:
+    with ties, empty blocks, and blocks longer than the window."""
+    from cwskim.accel import accel
+    from cwskim.decoder import percentile_rows
+    if accel is None:
+        pytest.skip("cwskim._accel is not built")
+    rng = np.random.default_rng(5)
+    for hl in (1, 7, 40, 1200):
+        ks, hist = accel.KeyState(hl), np.zeros(0, np.float32)
+        for _ in range(300):
+            a = (rng.integers(0, 6, size=rng.integers(0, 45)) / 4).astype(np.float32)
+            hist = np.concatenate([hist, a])[-hl:]
+            sig = ks.step(a, 3, 4, 0.1, 2.6, 0, 0.15, 8.0)[0]
+            assert sig == (float(percentile_rows(hist[None, :], 95)[0]) if len(hist) else 0.0)
+
+
 def test_decoder_accel_matches_numpy():
     """The C++ array stage and splits give the NumPy decoder's text, speed and levels exactly,
     clean or noisy (where the text is garbage, it is the same garbage)."""

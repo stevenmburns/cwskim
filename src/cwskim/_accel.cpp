@@ -29,6 +29,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -141,14 +142,29 @@ public:
         if (hist_len < 1) throw std::invalid_argument("hist_len must be at least 1");
     }
     KeyState clone() const { return *this; }
+    struct Result {
+        double sig;
+        bool valid;
+        int n;                       // frames decided
+        std::vector<int> edges;      // where the key state changes
+        int last_one;                // the last key-down frame, or -1
+    };
     // One block of amplitudes. Returns (sig, valid, frames decided, indexes where the key state changes, index of the
     // last key-down frame or -1), with the same arithmetic as _key_states.
     py::tuple step(const farr& amp_in, int span, int w, double noise, double min_snr, int start, double floor_frac,
                    double floor_noise)
     {
+        Result r;
+        advance(r, amp_in.data(), static_cast<size_t>(amp_in.size()), span, w, noise, min_snr, start, floor_frac,
+                floor_noise);
+        py::list edges;
+        for (int e : r.edges) edges.append(e);
+        return py::make_tuple(r.sig, r.valid, r.n, edges, r.last_one);
+    }
+    void advance(Result& r, const float* amp, size_t na, int span, int w, double noise, double min_snr, int start,
+                 double floor_frac, double floor_noise)
+    {
         if (span < 1 || w < 2) throw std::invalid_argument("span must be at least 1 and w at least 2");
-        const float* amp = amp_in.data();
-        const size_t na = static_cast<size_t>(amp_in.size());
         // the last six seconds and their 95th percentile
         slide(amp, na);
         const double long_sig = hist_.empty() ? 0.0 : static_cast<double>(p95());
@@ -178,7 +194,7 @@ public:
         z.insert(z.end(), buf.begin(), buf.end());
         const double fl = std::max({floor_frac * long_sig, std::min(0.45 * long_sig, floor_noise * noise), 3.2 * noise});
         const float floor_f = static_cast<float>(fl), nf = static_cast<float>(noise);
-        py::list edges;
+        r.edges.clear();
         int8_t cur = static_cast<int8_t>(start), prev = cur;
         int last_one = -1;
         for (size_t i = 0; i < n; ++i) {
@@ -191,43 +207,64 @@ public:
             } else {
                 cur = 0;
             }
-            if (cur != prev) edges.append(static_cast<int>(i));
+            if (cur != prev) r.edges.push_back(static_cast<int>(i));
             prev = cur;
             if (cur) last_one = static_cast<int>(i);
         }
         smh_.insert(smh_.end(), buf.begin(), buf.begin() + n);
         if (smh_.size() > 400) smh_.erase(smh_.begin(), smh_.end() - 400);
         wait_.assign(buf.begin() + n, buf.end());
-        return py::make_tuple(long_sig, valid, static_cast<int>(n), edges, last_one);
+        r.sig = long_sig;
+        r.valid = valid;
+        r.n = static_cast<int>(n);
+        r.last_one = last_one;
     }
 
 private:
-    // hist_ gains the block and loses what falls out of the window; sorted_ follows it in one merge
+    // hist_ gains the block and loses what falls out of the window. sorted_ follows: binary searches find where each
+    // leaving value is and where each new one goes, and the runs between those places are copied whole (on the
+    // board's in-order cores a value-by-value merge of the whole window cost as much as everything else here).
     void slide(const float* amp, size_t na)
     {
-        std::vector<float> in(amp, amp + na), out;
-        for (size_t j = 0; j < na; ++j) hist_.push_back(amp[j]);
-        while (hist_.size() > static_cast<size_t>(hist_len_)) {
-            out.push_back(hist_.front());
-            hist_.pop_front();
+        // the oldest values leave; with a block longer than the window, so do the block's own first ones, which
+        // never join sorted_
+        const size_t old = hist_.size(), pops = old + na - std::min(old + na, static_cast<size_t>(hist_len_));
+        const size_t pop_old = std::min(pops, old), skip = pops - pop_old;
+        out_.assign(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(pop_old));
+        hist_.erase(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(pop_old));
+        in_.assign(amp + skip, amp + na);
+        hist_.insert(hist_.end(), in_.begin(), in_.end());
+        std::sort(in_.begin(), in_.end());
+        std::sort(out_.begin(), out_.end());
+        const float* a = sorted_.data();
+        const size_t n = sorted_.size();
+        gone_.clear();                                   // places of the leaving values in sorted_, rising
+        size_t from = 0;
+        for (const float v : out_) {
+            const size_t k = static_cast<size_t>(std::lower_bound(a + from, a + n, v) - a);
+            if (k == n || a[k] != v) throw std::runtime_error("KeyState: a value left the window that was not in it (NaN?)");
+            gone_.push_back(k);
+            from = k + 1;
         }
-        std::sort(in.begin(), in.end());
-        std::sort(out.begin(), out.end());
-        merged_.clear();
-        merged_.reserve(hist_.size());
-        size_t i = 0, j = 0, o = 0;
-        while (i < sorted_.size() || j < in.size()) {
-            if (i < sorted_.size() && o < out.size() && sorted_[i] == out[o]) {   // one leaving value: skip it
-                ++i;
-                ++o;
-            } else if (j < in.size() && (i == sorted_.size() || in[j] < sorted_[i])) {
-                merged_.push_back(in[j++]);
+        merged_.resize(hist_.size());
+        float* m = merged_.data();
+        size_t cur = 0, r = 0, i = 0;
+        while (r < gone_.size() || i < in_.size()) {
+            // a new value goes before the first element above it; at the same place it goes in before a removal
+            const size_t at = i < in_.size() ? static_cast<size_t>(std::upper_bound(a + cur, a + n, in_[i]) - a) : n;
+            const bool insert = i < in_.size() && (r == gone_.size() || at <= gone_[r]);
+            const size_t pos = insert ? at : gone_[r];
+            std::copy(a + cur, a + pos, m);
+            m += pos - cur;
+            cur = pos;
+            if (insert) {
+                *m++ = in_[i++];
             } else {
-                merged_.push_back(sorted_[i++]);
+                ++cur;
+                ++r;
             }
         }
-        if (o != out.size() || merged_.size() != hist_.size())
-            throw std::runtime_error("KeyState: a value left the window that was not in it (NaN?)");
+        std::copy(a + cur, a + n, m);
         sorted_.swap(merged_);
     }
     // percentile(hist, 95): the order statistics at lo and lo + 1, interpolated
@@ -243,7 +280,262 @@ private:
     int hist_len_;
     std::deque<float> hist_;
     std::vector<float> sorted_, merged_;              // hist_ in order; the next sorted_, kept for its capacity
+    std::vector<float> in_, out_;                     // scratch, kept for their capacity
+    std::vector<size_t> gone_;
     std::vector<float> tail_, wait_, smh_;
+};
+
+std::tuple<int, double, double, double> split_log(std::vector<double> v, int first, int last);
+
+// decoder.CwDecoder in C++: the same steps, state and arithmetic, so the same text. On the board the decoders' Python,
+// a few hundred microseconds a channel a block, was half a 192k band's work. decoder.py keeps the Python as the
+// reference, and the tests compare the two.
+std::map<std::string, std::string> morse_table;      // set once by decoder.py from morse.DECODE
+std::string morse_unknown = "*";
+
+void set_morse(const std::map<std::string, std::string>& table, const std::string& unknown)
+{
+    morse_table = table;
+    morse_unknown = unknown;
+}
+
+struct CwConsts {
+    double rayleigh_mean, smooth_dits, local_dits, floor_frac, floor_noise, over_s;
+    int over_marks;
+};
+
+class CwCore {
+public:
+    CwCore(double frame_rate, double dit, double min_snr, int hist_len, const CwConsts& k)
+        : k_(k), s_(frame_rate, dit, min_snr, hist_len) {}
+
+    // CwDecoder.feed: decodes a block of amplitudes; returns the new text.
+    std::string feed(const farr& amp_in, double noise_rms)
+    {
+        const float* a = amp_in.data();
+        const size_t na = static_cast<size_t>(amp_in.size());
+        const bool quiet = s_.state == 0 && (s_.frame == 0 || static_cast<double>(s_.run) >= k_.over_s * s_.fr);
+        if (quiet && (!snap_ || (s_.n_marks == snap_marks_ &&
+                                 static_cast<double>(blocks_.size() * na) > 2 * s_.fr))) {
+            release();                                   // as the Python: the text held so far is dropped
+            snap_ = std::make_unique<State>(s_);
+            snap_marks_ = s_.n_marks;
+        }
+        std::string text = step(s_, a, na, noise_rms);
+        if (!snap_) return text;
+        blocks_.emplace_back(std::vector<float>(a, a + na), noise_rms);
+        held_.push_back(text);
+        const long long fresh = s_.n_marks - snap_marks_;
+        if (fresh < k_.over_marks && blocks_.size() < 200) return "";
+        std::vector<double> marks;
+        if (fresh) {
+            const size_t take = std::min(static_cast<size_t>(fresh), s_.marks.size());
+            marks.assign(s_.marks.end() - static_cast<std::ptrdiff_t>(take), s_.marks.end());
+        }
+        double est;
+        if (two_group_dit(marks, est) && std::abs(est / snap_->dit - 1) > 0.3) {
+            auto blocks = std::move(blocks_);
+            State snap = std::move(*snap_);
+            snap.dit = est;
+            snap.marks.assign(marks.begin(), marks.end());
+            s_ = std::move(snap);
+            snap_.reset();
+            blocks_.clear();
+            held_.clear();
+            std::string out;
+            for (const auto& b : blocks) out += step(s_, b.first.data(), b.first.size(), b.second);
+            return out;
+        }
+        return release();
+    }
+
+    double fr() const { return s_.fr; }
+    double dit() const { return s_.dit; }
+    double word_dits() const { return s_.word_dits; }
+    long long frame() const { return s_.frame; }
+    long long last_mark() const { return s_.last_mark; }
+    double sig() const { return s_.sig; }
+    double noise() const { return s_.noise; }
+    bool valid() const { return s_.valid; }
+    int state() const { return s_.state; }
+    long long run() const { return s_.run; }
+    long long n_marks() const { return s_.n_marks; }
+    const std::string& symbol() const { return s_.symbol; }
+
+private:
+    struct State {
+        State(double frame_rate, double dit_, double min_snr_, int hist_len)
+            : fr(frame_rate), dit(dit_), min_snr(min_snr_), ks(hist_len) {}
+        double fr, dit, min_snr;
+        KeyState ks;
+        KeyState::Result kr;
+        int state = 0;
+        long long run = 0;
+        std::deque<std::array<long long, 2>> pending;    // finished runs (state, length) waiting for glitch checks
+        bool flushed = false;
+        std::string symbol;
+        std::deque<double> marks, gaps;                  // at most 40 each
+        double word_dits = 5.0;
+        long long frame = 0, last_mark = -1000000000LL;
+        double sig = 0.0, noise = 0.0;
+        bool valid = false;
+        long long n_marks = 0;
+    };
+
+    static void push40(std::deque<double>& d, double v)
+    {
+        d.push_back(v);
+        if (d.size() > 40) d.pop_front();
+    }
+    static double clip(double x, double lo, double hi) { return std::min(std::max(x, lo), hi); }
+    static int pyround(double x) { return static_cast<int>(std::nearbyint(x)); }   // ties to even, as round()
+
+    std::string release()
+    {
+        std::string text;
+        for (const auto& h : held_) text += h;
+        snap_.reset();
+        blocks_.clear();
+        held_.clear();
+        return text;
+    }
+
+    // CwDecoder._feed
+    std::string step(State& s, const float* amp, size_t na, double noise_rms)
+    {
+        std::string out;
+        s.noise = k_.rayleigh_mean * noise_rms;
+        const int span = std::max(1, pyround(k_.smooth_dits * s.dit));
+        const int w = std::max(2, pyround(k_.local_dits * s.dit));
+        s.ks.advance(s.kr, amp, na, span, w, s.noise, s.min_snr, s.state, k_.floor_frac, k_.floor_noise);
+        s.sig = s.kr.sig;
+        s.valid = s.kr.valid;
+        const long long n = s.kr.n;
+        long long pos = 0;
+        for (const int e : s.kr.edges) {
+            s.run += e - pos;
+            finish_run(s, s.state, s.run, out);
+            s.state = 1 - s.state;
+            s.run = 0;
+            pos = e;
+        }
+        s.run += n - pos;
+        s.frame += n;
+        if (s.kr.last_one >= 0) s.last_mark = s.frame - (n - 1 - s.kr.last_one);
+        if (s.state == 0 && !s.flushed && static_cast<double>(s.run) > std::max(5.0, s.word_dits) * s.dit) {
+            drain(s, true, out);
+            out += end_char(s);
+            out += " ";
+            s.flushed = true;
+        }
+        return out;
+    }
+    void finish_run(State& s, int state, long long length, std::string& out)
+    {
+        if (state == 0 && s.flushed) {
+            s.flushed = false;
+            push40(s.gaps, static_cast<double>(length) / s.dit);
+            update_spacing(s);
+            return;
+        }
+        s.pending.push_back({state, length});
+        drain(s, false, out);
+    }
+    void drain(State& s, bool force, std::string& out)
+    {
+        auto& p = s.pending;
+        while (p.size() >= 3) {
+            const auto a = p[0], b = p[1], c = p[2];
+            if (static_cast<double>(b[1]) < 0.33 * s.dit && a[0] == c[0]) {   // glitch: merge it away
+                p.erase(p.begin(), p.begin() + 3);
+                p.push_front({a[0], a[1] + b[1] + c[1]});
+                continue;
+            }
+            const auto e = p.front();
+            p.pop_front();
+            element(s, static_cast<int>(e[0]), e[1], out);
+        }
+        if (force)
+            while (!p.empty()) {
+                const auto e = p.front();
+                p.pop_front();
+                element(s, static_cast<int>(e[0]), e[1], out);
+            }
+    }
+    void element(State& s, int state, long long length, std::string& out)
+    {
+        const double len = static_cast<double>(length);
+        if (state == 1) {
+            if (len < 0.33 * s.dit) return;
+            push40(s.marks, len);
+            ++s.n_marks;
+            update_speed(s);
+            s.symbol += len < 2 * s.dit ? "." : "-";
+            if (s.symbol.size() > 8) {                   // runaway: not Morse
+                s.symbol.clear();
+                out += morse_unknown;
+            }
+            return;
+        }
+        if (len < 2 * s.dit) return;
+        push40(s.gaps, len / s.dit);
+        update_spacing(s);
+        out += end_char(s);
+        if (len >= s.word_dits * s.dit) out += " ";
+    }
+    void update_spacing(State& s)
+    {
+        std::vector<double> g;
+        for (const double x : s.gaps)
+            if (x < 25) g.push_back(x);
+        if (g.size() < 8) return;
+        const auto [split, ch, word, gm] = split_log(g, 2, 1);
+        (void)gm;
+        if (!split) return;
+        double target;
+        if (word / ch >= 1.8) target = clip(std::min(std::sqrt(ch * word), 1.75 * ch), 4.0, 14.0);
+        else if (ch > 5.5) target = clip(1.6 * ch, 5.0, 14.0);
+        else target = 5.0;
+        s.word_dits = 0.7 * s.word_dits + 0.3 * target;
+    }
+    std::string end_char(State& s)
+    {
+        if (s.symbol.empty()) return "";
+        const auto it = morse_table.find(s.symbol);
+        s.symbol.clear();
+        return it == morse_table.end() ? morse_unknown : it->second;
+    }
+    void update_speed(State& s)
+    {
+        if (s.marks.size() < 4) return;
+        const auto [split, shrt, lng, m] = split_log(std::vector<double>(s.marks.begin(), s.marks.end()), 1, 0);
+        double est;
+        if (2.0 <= lng / shrt && lng / shrt <= 4.5) {
+            const int n1 = split, n2 = static_cast<int>(s.marks.size()) - split;
+            est = (shrt * n1 + lng / 3 * n2) / (n1 + n2);
+        } else {                                         // one group only: dits or dahs?
+            est = m < 2 * s.dit ? m : m / 3;
+        }
+        const double lo = s.fr * 1.2 / 55, hi = s.fr * 1.2 / 8;
+        s.dit = 0.7 * s.dit + 0.3 * clip(est, lo, hi);
+    }
+    static bool two_group_dit(const std::vector<double>& marks, double& est)
+    {
+        if (marks.size() < 4) return false;
+        const auto [split, shrt, lng, m] = split_log(marks, 1, 0);
+        (void)m;
+        if (!(2.0 <= lng / shrt && lng / shrt <= 4.5)) return false;
+        const int n1 = split, n2 = static_cast<int>(marks.size()) - split;
+        est = (shrt * n1 + lng / 3 * n2) / (n1 + n2);
+        return true;
+    }
+
+    CwConsts k_;
+    State s_;
+    std::unique_ptr<State> snap_;                       // the state at the start of this over
+    long long snap_marks_ = 0;
+    std::vector<std::pair<std::vector<float>, double>> blocks_;   // input since then
+    std::vector<std::string> held_;                     // text decoded since then, not yet released
 };
 
 // The decoder's two-group split of marks or gaps: sort, take logs, and split where the
@@ -828,6 +1120,31 @@ PYBIND11_MODULE(_accel, m) {
         .def("step", &KeyState::step, py::arg("amp"), py::arg("span"), py::arg("w"), py::arg("noise"),
              py::arg("min_snr"), py::arg("start"), py::arg("floor_frac"), py::arg("floor_noise"))
         .def("clone", &KeyState::clone);
+    m.def("set_morse", &set_morse, py::arg("table"), py::arg("unknown"), "The Morse table CwCore decodes with.");
+    py::class_<CwCore>(m, "CwCore", "decoder.CwDecoder in C++ (decoder.py makes one when it can)")
+        .def(py::init([](double frame_rate, double dit, double min_snr, int hist_len, double rayleigh_mean,
+                         double smooth_dits, double local_dits, double floor_frac, double floor_noise, double over_s,
+                         int over_marks) {
+                 return CwCore(frame_rate, dit, min_snr, hist_len,
+                               CwConsts{rayleigh_mean, smooth_dits, local_dits, floor_frac, floor_noise, over_s,
+                                        over_marks});
+             }),
+             py::arg("frame_rate"), py::arg("dit"), py::arg("min_snr"), py::arg("hist_len"), py::arg("rayleigh_mean"),
+             py::arg("smooth_dits"), py::arg("local_dits"), py::arg("floor_frac"), py::arg("floor_noise"),
+             py::arg("over_s"), py::arg("over_marks"))
+        .def("feed", &CwCore::feed, py::arg("amp"), py::arg("noise_rms"))
+        .def_property_readonly("fr", &CwCore::fr)
+        .def_property_readonly("dit", &CwCore::dit)
+        .def_property_readonly("word_dits", &CwCore::word_dits)
+        .def_property_readonly("frame", &CwCore::frame)
+        .def_property_readonly("last_mark", &CwCore::last_mark)
+        .def_property_readonly("sig", &CwCore::sig)
+        .def_property_readonly("noise", &CwCore::noise)
+        .def_property_readonly("valid", &CwCore::valid)
+        .def_property_readonly("state", &CwCore::state)
+        .def_property_readonly("run", &CwCore::run)
+        .def_property_readonly("n_marks", &CwCore::n_marks)
+        .def_property_readonly("symbol", &CwCore::symbol);
 #if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");

@@ -53,7 +53,40 @@ def thresholds(local: np.ndarray, noise: float) -> tuple[np.ndarray, np.ndarray]
     return noise + 0.55 * (local - noise), noise + 0.40 * (local - noise)
 
 
-class CwDecoder:
+class _Reported:
+    """What a decoder reports, from its state: shared by CwDecoder and the C++ one, so both report the same."""
+    fr: float
+    dit: float
+    sig: float
+    noise: float
+    frame: int
+    last_mark: int
+
+    @property
+    def wpm(self) -> float:
+        return self.fr * 1.2 / self.dit
+
+    @property
+    def snr_db(self) -> float:
+        """Key-down power over noise power in this channel's bandwidth."""
+        if self.noise <= 0 or self.sig <= self.noise:
+            return 0.0
+        ratio = (self.sig / (self.noise / RAYLEIGH_MEAN)) ** 2 - 1
+        return 10 * np.log10(max(ratio, 1e-3))
+
+    def idle_seconds(self) -> float:
+        return (self.frame - self.last_mark) / self.fr
+
+
+class CwDecoder(_Reported):
+    """With the C++ extension, CwDecoder(...) gives the same decoder in C++ (accel.CwCore: the same steps and
+    arithmetic, so the same text); this class is the reference, and the decoder without it."""
+
+    def __new__(cls, *args, **kwargs):
+        if cls is CwDecoder and (args or kwargs) and accel is not None and _CwDecoderC is not None:
+            return _c_decoder(*args, **kwargs)
+        return super().__new__(cls)          # (copy.copy comes here without arguments)
+
     def __init__(self, frame_rate: float, wpm: float = 22.0, min_snr: float = 2.6):
         self.fr = frame_rate
         self.dit = frame_rate * morse.unit_seconds(wpm)      # in frames
@@ -77,27 +110,9 @@ class CwDecoder:
         self.noise = 0.0
         self.valid = False
         self.n_marks = 0              # marks so far
-        # with the C++ extension, the array stage keeps hist, tail, sm_hist and sm_wait itself
-        self._ks = accel.KeyState(self.hist_len) if accel is not None else None
         self._snap = None             # (state at the start of this over, its mark count)
         self._blocks: list = []       # input since then, to decode again at the over's own speed
         self._held: list[str] = []    # text decoded since then, not yet released
-
-    # --- reported values -------------------------------------------------
-    @property
-    def wpm(self) -> float:
-        return self.fr * 1.2 / self.dit
-
-    @property
-    def snr_db(self) -> float:
-        """Key-down power over noise power in this channel's bandwidth."""
-        if self.noise <= 0 or self.sig <= self.noise:
-            return 0.0
-        ratio = (self.sig / (self.noise / RAYLEIGH_MEAN)) ** 2 - 1
-        return 10 * np.log10(max(ratio, 1e-3))
-
-    def idle_seconds(self) -> float:
-        return (self.frame - self.last_mark) / self.fr
 
     # --- main entry ------------------------------------------------------
     def feed(self, amp: np.ndarray, noise_rms: float) -> str:
@@ -144,8 +159,6 @@ class CwDecoder:
         c.pending = [list(r) for r in self.pending]
         c.marks = collections.deque(self.marks, maxlen=self.marks.maxlen)
         c.gaps = collections.deque(self.gaps, maxlen=self.gaps.maxlen)
-        if self._ks is not None:
-            c._ks = self._ks.clone()
         self._snap, self._blocks, self._held = keep
         return c
 
@@ -159,11 +172,7 @@ class CwDecoder:
         self.noise = RAYLEIGH_MEAN * noise_rms
         span = max(1, int(round(SMOOTH_DITS * self.dit)))
         w = max(2, int(round(LOCAL_DITS * self.dit)))
-        if self._ks is not None:
-            self.sig, self.valid, n, edges, last_one = self._ks.step(amp, span, w, self.noise, self.min_snr,
-                                                                    self.state, FLOOR, FLOOR_NOISE)
-        else:
-            n, edges, last_one = self._key_states(amp, span, w)
+        n, edges, last_one = self._key_states(amp, span, w)
 
         # Runs: where the state changes, a run ends.
         pos = 0
@@ -187,7 +196,7 @@ class CwDecoder:
         return "".join(out)
 
     def _key_states(self, amp: np.ndarray, span: int, w: int) -> tuple[int, list[int], int]:
-        """The array stage of _feed in NumPy (the reference for accel.KeyState): the
+        """The array stage of _feed (the reference for accel.KeyState, which CwCore uses): the
         levels, the key state of the frames decided now, and where it changes.
         Returns (frames decided, indexes where the state changes, index of the last
         key-down frame or -1)."""
@@ -326,6 +335,19 @@ class CwDecoder:
         lo, hi = self.fr * 1.2 / 55, self.fr * 1.2 / 8
         self.dit = 0.7 * self.dit + 0.3 * _clip(float(est), lo, hi)
 
+
+
+def _c_decoder(frame_rate: float, wpm: float = 22.0, min_snr: float = 2.6) -> CwDecoder:
+    return _CwDecoderC(frame_rate, frame_rate * morse.unit_seconds(wpm), min_snr, int(6 * frame_rate),
+                       RAYLEIGH_MEAN, SMOOTH_DITS, LOCAL_DITS, FLOOR, FLOOR_NOISE, OVER_S, OVER_MARKS)
+
+
+_CwDecoderC = None
+if accel is not None and hasattr(accel, "CwCore"):
+    accel.set_morse(morse.DECODE, morse.UNKNOWN)
+
+    class _CwDecoderC(_Reported, accel.CwCore):  # noqa: F811 (defined only with the extension)
+        """CwDecoder in C++: what CwDecoder(...) gives when the extension is built."""
 
 def _two_group_dit(marks: list[float]) -> float | None:
     """The dit length (frames) from marks that split cleanly into dits and dahs
