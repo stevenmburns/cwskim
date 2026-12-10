@@ -45,7 +45,8 @@ FLOOR = 0.15                    # ...but not below this fraction of the six-seco
 FLOOR_NOISE = 8.0               # nor below 45% of it unless that is over this many times the noise
 OVER_S = 1.0                    # silence that ends an over: the next one may be another station
 OVER_MARKS = 8                  # marks of a new over that set its speed before it is decoded
-SPACED_RUN = 6                  # this many one-letter words in a row: the sender spaced the letters out
+SPACED_RUN = 6                  # this many one-letter words in a row: the sender spaced the letters out,
+SPACED_SHORTER = 0.85           # if their gaps (the median) are under this fraction of the word gaps so far
 
 
 def thresholds(local: np.ndarray, noise: float) -> tuple[np.ndarray, np.ndarray]:
@@ -341,12 +342,18 @@ class CwDecoder(_Reported):
         stretching the gaps (character gaps from 4 dits to 7, word gaps from 10 to 16), and the
         recent gaps, mostly the old ones, kept the boundary at 6.4 dits for half a minute: every
         letter a word ("A T T E N D A N C E"). Text doesn't have SPACED_RUN one-letter words in a
-        row, so then the gaps are the new character gaps: start the spacing again from them."""
+        row, so then the gaps are the new character gaps: start the spacing again from them. But
+        only if they are shorter than the word gaps so far, a new group between the two: some
+        operators pause a full word gap between the letters of their call (N9QF: "N 9 Q F"),
+        and those are word gaps."""
         self.spaced = self.spaced + 1 if word else 0
         if self.spaced < SPACED_RUN:
             return
         self.spaced = 0
         recent = list(self.gaps)[-SPACED_RUN:]
+        mid = sorted(recent)
+        if (mid[SPACED_RUN // 2 - 1] + mid[SPACED_RUN // 2]) / 2 >= SPACED_SHORTER * self.word_gap:
+            return
         logs = 0.0
         for x in recent:              # summed in order, as the C++ does (sum() compensates)
             logs += math.log(x)

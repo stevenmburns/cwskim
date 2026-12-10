@@ -400,6 +400,13 @@ def test_a_sudden_change_to_wider_spacing_is_followed_within_a_few_letters():
     assert max(len(run) for run in re.findall(r"(?:\b\w\b ?)+", out)) <= 2 * SPACED_RUN
 
 
+def test_a_call_sent_letter_by_letter_does_not_reset_the_spacing():
+    # 14068.9 N9QF sends "N 9 Q F", full word gaps between the letters: six one-letter words
+    # in a row, but word gaps, not a sender spacing out its characters ("NQPOTA IE N 9 Q F")
+    text = "CQ POTA DE N E N 9 Q F CQ POTA DE N 9 Q F CQ POTA DE N 9 Q F K"
+    assert " ".join(decode(shaped_envelope(text, 23, word_gap=8)).split()) == text
+
+
 def test_the_effective_speed_follows_the_spacing():
     env = w1aw_slowing_down()
     d = CwDecoder(200.0)
