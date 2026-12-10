@@ -28,23 +28,28 @@ FABRIC_GAIN = float(1 << 17)
 FABRIC_KEEP = 2      # the fabric's windowed samples carry 2 fraction bits, so its powers are 16 times larger
 
 
-def fabric_stft(window: np.ndarray, hop: int):
+def fabric_stft(window: np.ndarray, hop: int, shared: bool = False):
     """The fabric's channelizer as an accel.FabricStft for this window and hop, or None: not on such a board, the
-    overlay not loaded, another frame length, another process already using it, or CWSKIM_NO_FABRIC=1."""
+    overlay not loaded, another frame length, another process already using it, or CWSKIM_NO_FABRIC=1.
+
+    shared: take turns with other shared users a frame at a time (several bands, in this process or others), not hold
+    it; each frame then sends all its samples. CWSKIM_FABRIC_SHARED=1 makes every user shared."""
     if accel is None or not hasattr(accel, "FabricStft") or os.environ.get("CWSKIM_NO_FABRIC") == "1":
         return None
     if not any(os.path.exists(f"/sys/class/uio/uio{i}/name") and open(f"/sys/class/uio/uio{i}/name").read().strip()
                == "chan-window" for i in range(32)):
         return None
     try:
-        return accel.FabricStft(window, hop, FABRIC_GAIN)
+        shared = shared or os.environ.get("CWSKIM_FABRIC_SHARED") == "1"
+        return accel.FabricStft(window, hop, FABRIC_GAIN, shared)
     except (RuntimeError, OSError, ValueError) as e:
         print(f"cwskim: channelizer on the CPU, not the fabric: {e}", file=sys.stderr)
         return None
 
 
 class Stft:
-    def __init__(self, fs: float, bin_hz: float = 47.0, frame_rate: float = 200.0, fabric: bool = True):
+    def __init__(self, fs: float, bin_hz: float = 47.0, frame_rate: float = 200.0, fabric: bool = True,
+                 fabric_shared: bool = False):
         self.fs = float(fs)
         self.n = 1 << int(np.ceil(np.log2(fs / bin_hz)))
         self.hop = max(1, int(round(fs / frame_rate)))
@@ -53,7 +58,7 @@ class Stft:
         # on average; then signal powers read directly against the noise.
         self.scale = 1.0 / np.sqrt(np.sum(self.window ** 2))
         self._buf = np.zeros(0, dtype=np.complex64)
-        self._fabric = fabric_stft(self.window, self.hop) if fabric else None
+        self._fabric = fabric_stft(self.window, self.hop, fabric_shared) if fabric else None
         # the fabric's powers are |FFT(x gain w 2^KEEP)|^2: this brings them to the scale of the code below
         self._fabric_scale = float((self.scale / (FABRIC_GAIN * (1 << FABRIC_KEEP))) ** 2)
 

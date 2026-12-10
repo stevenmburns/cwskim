@@ -817,13 +817,26 @@ py::array_t<float> percentile_cols(py::array_t<float> a, double q, py::object co
 
 class FabricStft {
 public:
-    FabricStft(py::array_t<float, py::array::c_style | py::array::forcecast> window, int hop, float gain)
-        : n_(static_cast<int>(window.size())), hop_(hop), gain_(gain), due_(n_)
+    // shared: several FabricStfts, in this process or others, take turns with the fabric a frame at a time. The fabric
+    // then makes a frame of every N samples (its HOP register is N) and keeps nothing between frames: each frame sends
+    // its N samples whole, under the window device's lock, and the hop between frames is kept here. Without shared,
+    // this one holds the fabric for its lifetime, and the fabric keeps the overlap (N + hop samples a frame are not
+    // sent again), which costs the DMA less.
+    FabricStft(py::array_t<float, py::array::c_style | py::array::forcecast> window, int hop, float gain, bool shared)
+        : n_(static_cast<int>(window.size())), hop_(hop), gain_(gain), due_(n_), shared_(shared)
     {
         if (n_ < 16 || (n_ & (n_ - 1))) throw std::invalid_argument("frame length must be a power of two");
         if (hop < 1 || hop > 65535) throw std::invalid_argument("hop must be 1 to 65535");
-        win_fd_ = open_locked(uio("chan-window"), "the channelizer's window (chan-window: load the overlay, Apps/chan)");
-        dma_fd_ = open_locked(uio("dma-controller@60010000"), "the fabric DMA controller");
+        if (shared && n_ > 65535) throw std::invalid_argument("shared needs a frame length the HOP register holds");
+        const char* win_what = "the channelizer's window (chan-window: load the overlay, Apps/chan)";
+        if (shared) {
+            win_fd_ = open_device(uio("chan-window"), win_what);
+            dma_fd_ = open_device(uio("dma-controller@60010000"), "the fabric DMA controller");
+            lock_turn();                 // the settings below are the same for every shared user
+        } else {
+            win_fd_ = open_locked(uio("chan-window"), win_what);
+            dma_fd_ = open_locked(uio("dma-controller@60010000"), "the fabric DMA controller");
+        }
         w_ = static_cast<volatile uint32_t*>(map(win_fd_, 0x4000, "chan-window"));
         dma_ = static_cast<volatile uint32_t*>(map(dma_fd_, 0x1000, "the DMA controller"));
         buf_fd_ = ::open("/dev/udmabuf-ddr-c0", O_RDWR);
@@ -839,7 +852,7 @@ public:
         // leaves the controller's queue, and without the mask the controller stops after one copy. The kernel clears
         // only the completion event, so copy() clears any error itself.
         dma_[DmaIntMask] = 0xF;
-        w_[RegHop] = static_cast<uint32_t>(hop);
+        w_[RegHop] = static_cast<uint32_t>(shared ? n_ : hop);
         w_[RegWinAddr] = 0;
         const float* wp = window.data();
         for (int i = 0; i < n_; ++i) {
@@ -850,6 +863,7 @@ public:
         }
         w_[RegControl] = 1;              // a fresh stream: no samples, no frames
         w_[RegStatus] = StatusUnderflow;
+        if (shared) ::flock(win_fd_, LOCK_UN);
     }
 
     ~FabricStft()
@@ -879,7 +893,15 @@ public:
     }
 
     // The frames m more samples would complete: frame k is due once due_ + k hop samples have been sent.
-    long long frames_for(long long m) const { return sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_; }
+    long long frames_for(long long m) const
+    {
+        if (shared_) {                   // the history holds what the next frame starts with
+            const long long have = static_cast<long long>(hist_.size()) + m;
+            return have < n_ ? 0 : 1 + (have - n_) / hop_;
+        }
+        return sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_;
+    }
+    bool shared() const { return shared_; }
     // Feeds samples and returns the frames they complete, (frames, n) powers times out_scale.
     py::array_t<float> process(py::array_t<cf, py::array::c_style | py::array::forcecast> iq, float out_scale)
     {
@@ -926,6 +948,10 @@ private:
     // Streams m samples through the channelizer, handing each frame's powers (in the DMA buffer) to sink.
     template <class Sink> void run(const cf* x, long long m, Sink sink)
     {
+        if (shared_) {
+            run_shared(x, m, sink);
+            return;
+        }
         // Each DMA chain reads the frame that is due, if one is, and then sends the samples up to the next one: one
         // interrupt a frame. A frame still due when the samples run out is read on its own, so each call returns the
         // frames its samples complete.
@@ -980,6 +1006,62 @@ private:
             t_[TSink] += now() - t0;
         }
     }
+    // Shared: keeps the samples the next frame needs, and for each frame takes the fabric, sends its N samples, waits
+    // for it, reads its powers and gives the fabric back. The stream is reset first, so the fabric's count of samples
+    // since the last frame is 0 whoever used it before.
+    template <class Sink> void run_shared(const cf* x, long long m, Sink& sink)
+    {
+        const float lim = static_cast<float>((1 << 17) - 1);
+        hist_.insert(hist_.end(), x, x + m);
+        size_t start = 0;
+        while (hist_.size() - start >= static_cast<size_t>(n_)) {
+            double t0 = now();
+            lock_turn();
+            double t1 = now();
+            t_[TLock] += t1 - t0;
+            try {
+                w_[RegControl] = 1;
+                w_[RegStatus] = StatusUnderflow;
+                const float* xf = reinterpret_cast<const float*>(hist_.data() + start);
+                for (int i = 0; i < 2 * n_; ++i) buf_[i] = static_cast<uint32_t>(to_input(xf[i] * gain_, lim));
+                t0 = now();
+                t_[TConvert] += t0 - t1;
+                xfers_.clear();
+                for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 8; done < bytes; done += MaxCopy)
+                    xfers_.push_back({BufPhys + done, WinSamples, std::min(MaxCopy, bytes - done)});
+                chain();
+                t1 = now();
+                t_[TDma] += t1 - t0;
+                wait_ready();
+                t0 = now();
+                t_[TWait] += t0 - t1;
+                xfers_.clear();
+                add_powers();
+                chain();
+                t1 = now();
+                t_[TDma] += t1 - t0;
+                read_frame(sink);
+                t_[TSink] += now() - t1;
+            } catch (...) {
+                ::flock(win_fd_, LOCK_UN);
+                throw;
+            }
+            ::flock(win_fd_, LOCK_UN);
+            start += static_cast<size_t>(hop_);
+            sent_ += hop_;
+        }
+        hist_.erase(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(start));
+    }
+    // Takes the window device's lock: shared users hold it for a frame, so wait for it, but not for ever (a FabricStft
+    // without shared holds it for good).
+    void lock_turn()
+    {
+        for (int tries = 0; ::flock(win_fd_, LOCK_EX | LOCK_NB) != 0; ++tries) {
+            if (errno != EWOULDBLOCK && errno != EINTR) throw std::system_error(errno, std::generic_category(), "flock");
+            if (tries > 20000) throw std::runtime_error("the channelizer stayed in use by another process for 2 s");
+            ::usleep(100);
+        }
+    }
     void wait_ready()
     {
         for (int spin = 0; !(w_[RegStatus] & StatusReady); ++spin)
@@ -1031,6 +1113,12 @@ private:
         throw std::runtime_error(std::string("no UIO device named ") + name);
     }
 
+    static int open_device(const std::string& path, const char* what)
+    {
+        const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), std::string(what) + " " + path);
+        return fd;
+    }
     static int open_locked(const std::string& path, const char* what)
     {
         const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
@@ -1057,6 +1145,14 @@ private:
         if (!k) return;
         if (k - 1 > MaxDescs) throw std::runtime_error("too many copies for one DMA chain");
         const double c0 = cpu();
+        if (shared_) {
+            // Each open of the DMA device sees every interrupt: those of other users' chains would end this wait
+            // before this chain is done. Take them now; none comes while this one holds the fabric.
+            pollfd q{dma_fd_, POLLIN, 0};
+            uint32_t seen;
+            if (::poll(&q, 1, 0) > 0 && ::read(dma_fd_, &seen, 4) != 4)
+                throw std::runtime_error("reading the DMA controller's interrupt count");
+        }
         copies_ += static_cast<long long>(k);
         ++chains_;
         volatile uint32_t* ext = buf_ + DescOffset / 4;
@@ -1134,14 +1230,16 @@ private:
     volatile uint32_t* dma_ = nullptr;
     uint32_t* buf_ = nullptr;
     long long sent_ = 0, frames_ = 0;
-    enum { TConvert, TWait, TDma, TSink, NT };
-    static constexpr const char* TNames[NT] = {"convert", "wait", "dma", "sink"};
+    enum { TConvert, TWait, TDma, TSink, TLock, NT };
+    static constexpr const char* TNames[NT] = {"convert", "wait", "dma", "sink", "lock"};
     std::vector<Xfer> xfers_;
     long long chains_ = 0;
     double t_[NT] = {};
     double copy_cpu_ = 0;
     long long copies_ = 0;
     long long due_;                                      // samples sent when the next frame is due
+    bool shared_ = false;
+    std::vector<cf> hist_;                            // shared: the samples the next frames need
 };
 #endif  // __linux__
 
@@ -1185,8 +1283,9 @@ PYBIND11_MODULE(_accel, m) {
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");
     py::class_<FabricStft>(m, "FabricStft", "The channelizer in a PolarFire board's fabric (see channelizer.py)")
-        .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float>(),
-             py::arg("window"), py::arg("hop"), py::arg("gain"))
+        .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float, bool>(),
+             py::arg("window"), py::arg("hop"), py::arg("gain"), py::arg("shared") = false)
+        .def_property_readonly("shared", &FabricStft::shared)
         .def("process", &FabricStft::process, py::arg("iq"), py::arg("out_scale"))
         .def("process_ring", &FabricStft::process_ring, py::arg("iq"), py::arg("out_scale"), py::arg("ring"),
              py::arg("sums"), py::arg("pos"), py::arg("filled"))
