@@ -11,14 +11,21 @@ snapshot of their channels and how far behind real time they are, and (for
 the browser view) waterfall rows.
 
 A full ring drops that band's block, not the others', so one slow band
-can't hold up the rest. Workers start with the "spawn" method, the only one
+can't hold up the rest.
+
+CWSKIM_TIMING=<seconds> makes each worker report, that often, where its time
+went (printed to stderr): waiting for samples, skimming, and of the skimming,
+how long the thread ran on a core and how long it was ready to run but waited
+for one (Linux's schedstat), and the fabric's lock, DMA and frame waits. Workers start with the "spawn" method, the only one
 Windows has, and the same everywhere else.
 """
 from __future__ import annotations
 
 import dataclasses
 import multiprocessing as mp
+import os
 import queue
+import sys
 import time
 from multiprocessing import shared_memory
 from typing import Callable
@@ -90,6 +97,49 @@ class _Ring:
             self.shm.unlink()
 
 
+class _Timing:
+    """A worker's account of its time between reports (CWSKIM_TIMING): wall time waiting for samples and skimming,
+    the thread's time on a core and waiting for one (/proc/thread-self/schedstat, Linux only), and the deltas of the
+    fabric's own timing (FabricStft.timing) when the band uses it."""
+
+    def __init__(self, name: str, every: float, fabric):
+        self.name, self.every, self.fabric = name, every, fabric
+        self.idle = self.busy = 0.0
+        self._mark()
+
+    @staticmethod
+    def _sched() -> tuple[float, float] | None:
+        try:
+            with open("/proc/thread-self/schedstat") as f:
+                run, wait, _ = f.read().split()
+            return int(run) / 1e9, int(wait) / 1e9
+        except (OSError, ValueError):
+            return None
+
+    def _mark(self) -> None:
+        self.t0 = time.monotonic()
+        self.sched0 = self._sched()
+        self.fab0 = dict(self.fabric.timing()) if self.fabric is not None else None
+        self.idle = self.busy = 0.0
+
+    def due(self) -> bool:
+        return time.monotonic() - self.t0 >= self.every
+
+    def line(self) -> str:
+        dt = time.monotonic() - self.t0
+        out = f"{self.name}: {dt:.1f} s: waiting for samples {self.idle:.2f}, skimming {self.busy:.2f}"
+        sched = self._sched()
+        if sched is not None and self.sched0 is not None:
+            out += (f" (of all of it: on a core {sched[0] - self.sched0[0]:.2f}, ready but waiting for a core "
+                    f"{sched[1] - self.sched0[1]:.2f})")
+        if self.fab0 is not None:
+            fab = self.fabric.timing()
+            d = {k: fab[k] - self.fab0.get(k, 0) for k in ("lock", "dma", "wait", "convert", "sink") if k in fab}
+            out += "; fabric " + " ".join(f"{k} {v:.2f}" for k, v in d.items())
+        self._mark()
+        return out
+
+
 def _worker(i: int, cfg: BandConfig, ring_name: str, cap: int, inq, outq, fabric_shared: bool = False) -> None:
     """One band: take its samples from the ring as the main process announces them (the end of what it has
     written, through inq), feed them to a Skimmer, report spots, snapshots and rows. fabric_shared: the bands take
@@ -111,10 +161,15 @@ def _worker(i: int, cfg: BandConfig, ring_name: str, cap: int, inq, outq, fabric
     ring = _Ring(cap, ring_name)
     last = 0.0
     at = 0
+    every = float(os.environ.get("CWSKIM_TIMING") or 0)
+    timing = _Timing(cfg.name, every, getattr(sk.stft, "_fabric", None)) if every > 0 else None
     while True:
+        t0 = time.monotonic()
         try:
             end = inq.get(timeout=2.0)
         except queue.Empty:
+            if timing is not None:
+                timing.idle += time.monotonic() - t0
             if parent is not None and not parent.is_alive():   # main process killed: don't linger
                 ring.close()
                 return
@@ -123,10 +178,17 @@ def _worker(i: int, cfg: BandConfig, ring_name: str, cap: int, inq, outq, fabric
             break
         # The samples are copied out first, and only then is the read position given back (after the skimming):
         # the main process writes over a part of the ring only once the worker has said it is done with it.
+        t1 = time.monotonic()
         for x in ring.take(at, end):
             sk.process(x)
         at = end
         ring.read[0] = at
+        if timing is not None:
+            t2 = time.monotonic()
+            timing.idle += t1 - t0
+            timing.busy += t2 - t1
+            if timing.due():
+                outq.put(("timing", i, timing.line()))
         outq.put(("prog", i, sk.now))
         if sk.now - last >= 1.0:
             last = sk.now
@@ -209,6 +271,8 @@ class ParallelSkimmer:
                 b.channels = msg[3]
                 if self.on_channels:
                     self.on_channels(i, msg[3])
+            elif kind == "timing":
+                print(msg[2], file=sys.stderr, flush=True)
             elif kind == "done":
                 self._done.add(i)
 

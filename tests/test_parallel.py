@@ -71,3 +71,18 @@ def test_a_ring_shorter_than_a_block():
     par.close()
     assert {s.call for s in spots} == {"K1ABC"}
     assert par.bands[0].dropped == 0 and abs(par.bands[0].done_s - seconds) < 0.5
+
+
+def test_timing_reports(monkeypatch, capfd):
+    """CWSKIM_TIMING makes each worker report where its time went (to stderr), its band named."""
+    monkeypatch.setenv("CWSKIM_TIMING", "0.05")                   # the workers inherit it when they start
+    fs, seconds = 48000, 15
+    iq = synth.render([], fs, seconds, seed=1)
+    par = ParallelSkimmer([BandConfig("40 m", fs, 7.040e6)], drop=False)
+    block = int(0.1 * fs)
+    for k in range(0, len(iq), block):
+        par.feed([iq[k:k + block]])
+        par.poll()
+    par.close()
+    err = capfd.readouterr().err
+    assert "40 m: " in err and "waiting for samples" in err and "skimming" in err
