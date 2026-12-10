@@ -169,7 +169,9 @@ class Skimmer:
 
     # --- detection -------------------------------------------------------
     def detect(self) -> None:
-        h = self._ring[:, :self._filled]           # frame order doesn't matter here
+        # Frame order doesn't matter here, and every second frame is enough: a dit at 40 WPM is still three of
+        # them, and it halves the board's work (the percentiles over thousands of bins are its costliest step).
+        h = self._ring[:, :self._filled:2]
         p90 = percentile_rows(h, 90)
         floor = float(np.median(p90[self.usable]))
         cand = self.allowed & (p90 > floor * 10 ** (self.detect_db / 10))
