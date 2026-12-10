@@ -38,6 +38,9 @@ def read_iq_wav(path: str, block_s: float = 0.1, swap_iq: bool = False) -> tuple
             raw = w.readframes(n)
             if not raw:
                 break
+            if accel is not None and hasattr(accel, "pcm_to_iq"):
+                yield accel.pcm_to_iq(raw, width, swap_iq)
+                continue
             x = _pcm_to_float(raw, width).reshape(-1, 2)
             i, q = (x[:, 1], x[:, 0]) if swap_iq else (x[:, 0], x[:, 1])
             yield (i + 1j * q).astype(np.complex64)

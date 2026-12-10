@@ -744,6 +744,37 @@ def test_c_decoder_matches_the_python_one():
         assert len(text.split()) >= 4, text            # decoded something (garbled at low SNR is fine)
 
 
+def test_wav_blocks_with_and_without_cpp(tmp_path):
+    """read_iq_wav gives the same samples with accel.pcm_to_iq as with NumPy: 16, 24 and 32 bits, the extremes
+    included, and with I and Q swapped."""
+    import wave
+
+    from cwskim import sources
+    from cwskim.accel import accel
+    if accel is None or not hasattr(accel, "pcm_to_iq"):
+        pytest.skip("cwskim._accel is not built")
+    rng = np.random.default_rng(9)
+    for width in (2, 3, 4):
+        raw = bytearray(rng.integers(0, 256, size=2 * width * 5000, dtype=np.uint8).tobytes())
+        top = 2 * width * 10
+        raw[:top] = (b"\xff" * (width - 1) + b"\x7f") * 10 + (b"\x00" * (width - 1) + b"\x80") * 10
+        path = tmp_path / f"w{width}.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(width)
+            w.setframerate(48000)
+            w.writeframes(bytes(raw))
+        for swap in (False, True):
+            got = []
+            for use in (accel, None):
+                sources.accel = use
+                try:
+                    got.append(np.concatenate(list(sources.read_iq_wav(str(path), 0.01, swap)[1])))
+                finally:
+                    sources.accel = accel
+            assert got[0].dtype == got[1].dtype == np.complex64 and np.array_equal(got[0], got[1])
+
+
 def test_keystate_percentile_matches_a_full_sort():
     """KeyState's 95th percentile, kept by merging each block into a sorted window, is the full sort's every block:
     with ties, empty blocks, and blocks longer than the window."""
