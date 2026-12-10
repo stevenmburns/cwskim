@@ -29,3 +29,45 @@ def test_two_bands_in_workers():
     assert all(c and c[0][3] for c in chans)                      # each band's snapshot names its call
     assert all(b.dropped == 0 for b in par.bands)
     assert all(abs(b.done_s - seconds) < 0.5 for b in par.bands)  # the workers caught up
+
+
+def test_ring_wraps_and_returns_every_sample():
+    """The shared-memory ring between the main process and a worker: what goes in comes out, across the wrap."""
+    import numpy as np
+
+    from cwskim.parallel import _Ring
+    ring = _Ring(1000)
+    try:
+        other = _Ring(1000, ring.shm.name)                        # as a worker opens it
+        x = (np.arange(5000) + 1j * np.arange(5000)[::-1]).astype(np.complex64)
+        at, got = 0, []
+        for n in (300, 700, 999, 1, 1000, 2000 - 1000):          # ends at the wrap, and pieces as long as the ring
+            for k in range(0, n, 1000):
+                part = x[at + k:at + min(n, k + 1000)]
+                ring.put(at + k, part)
+                got += other.take(at + k, at + k + len(part))
+            at += n
+        assert np.array_equal(np.concatenate(got), x[:at])
+        other.close()
+    finally:
+        ring.close(unlink=True)
+
+
+def test_a_ring_shorter_than_a_block():
+    """With a ring of less than a block, feed() hands each block over in pieces and waits for the worker each time
+    (drop=False, as for recordings): nothing is lost, and the band still decodes."""
+    fs, seconds = 48000, 20
+    st = synth.Station(call="K1ABC", offset_hz=-4000.0, wpm=26, snr_db=18, text="CQ TEST K1ABC K1ABC",
+                       jitter=0.0, gap_s=0.5)
+    iq = synth.render([st], fs, seconds, seed=3)
+    spots = []
+    par = ParallelSkimmer([BandConfig("40 m", fs, 7.040e6)], on_spot=spots.append, queue_s=0.03, block_s=0.0075,
+                          drop=False)
+    block = int(0.1 * fs)                                         # 4800 samples; the ring holds 1440
+    assert par.rings[0].cap < block
+    for k in range(0, len(iq), block):
+        par.feed([iq[k:k + block]])
+        par.poll()
+    par.close()
+    assert {s.call for s in spots} == {"K1ABC"}
+    assert par.bands[0].dropped == 0 and abs(par.bands[0].done_s - seconds) < 0.5

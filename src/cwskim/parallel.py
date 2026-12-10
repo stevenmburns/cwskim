@@ -2,12 +2,15 @@
 
 Each band's work is independent, but Python runs one thread of Python code at
 a time, so bands skimmed in one process share one core. Here the main process
-keeps the radio and hands each band's IQ blocks to its own worker over a
-bounded queue. Workers send back spots as they happen, plus once a second a
+keeps the radio and hands each band's IQ to its own worker through a ring in
+shared memory, queue_s seconds long: it copies each block in and sends the
+worker only where the samples now end (pickling the blocks themselves, and the
+queue's feeder threads, took a third of a core at five 192k bands on a
+PolarFire board). Workers send back spots as they happen, plus once a second a
 snapshot of their channels and how far behind real time they are, and (for
 the browser view) waterfall rows.
 
-A full queue drops that band's block, not the others', so one slow band
+A full ring drops that band's block, not the others', so one slow band
 can't hold up the rest. Workers start with the "spawn" method, the only one
 Windows has, and the same everywhere else.
 """
@@ -17,6 +20,7 @@ import dataclasses
 import multiprocessing as mp
 import queue
 import time
+from multiprocessing import shared_memory
 from typing import Callable
 
 import numpy as np
@@ -48,9 +52,48 @@ class BandState:
         return max(0.0, self.sent_s - self.dropped_s - self.done_s)
 
 
-def _worker(i: int, cfg: BandConfig, inq, outq, fabric_shared: bool = False) -> None:
-    """One band: feed blocks to a Skimmer, report spots, snapshots and rows. fabric_shared: the bands take turns
-    with a PolarFire board's channelizer, a frame at a time."""
+class _Ring:
+    """A band's samples in shared memory: the main process writes them, the worker reads them. The first 64 bytes
+    hold how far the worker has read (an int64); then cap complex64 samples, sample k of the stream at k % cap."""
+    HEAD = 64
+
+    def __init__(self, cap: int, name: str | None = None):
+        self.cap = cap
+        self.shm = (shared_memory.SharedMemory(create=True, size=self.HEAD + 8 * cap) if name is None
+                    else shared_memory.SharedMemory(name=name))
+        self.read = np.ndarray((1,), dtype=np.int64, buffer=self.shm.buf)          # samples the worker has taken
+        self.data = np.ndarray((cap,), dtype=np.complex64, buffer=self.shm.buf, offset=self.HEAD)
+        if name is None:
+            self.read[0] = 0
+
+    def put(self, at: int, x: np.ndarray) -> None:
+        """Writes x as samples at..at + len(x) of the stream (the caller has checked there is room)."""
+        pos = at % self.cap
+        first = min(len(x), self.cap - pos)
+        self.data[pos:pos + first] = x[:first]
+        self.data[:len(x) - first] = x[first:]
+
+    def take(self, at: int, end: int) -> list[np.ndarray]:
+        """Copies of samples at..end, in at most two pieces (the ring may wrap between them)."""
+        out = []
+        while at < end:
+            pos = at % self.cap
+            k = min(end - at, self.cap - pos)
+            out.append(self.data[pos:pos + k].copy())
+            at += k
+        return out
+
+    def close(self, unlink: bool = False) -> None:
+        del self.read, self.data             # the views must go before the mapping can close
+        self.shm.close()
+        if unlink:
+            self.shm.unlink()
+
+
+def _worker(i: int, cfg: BandConfig, ring_name: str, cap: int, inq, outq, fabric_shared: bool = False) -> None:
+    """One band: take its samples from the ring as the main process announces them (the end of what it has
+    written, through inq), feed them to a Skimmer, report spots, snapshots and rows. fabric_shared: the bands take
+    turns with a PolarFire board's channelizer, a frame at a time."""
     import signal
 
     from .skimmer import Skimmer
@@ -65,22 +108,31 @@ def _worker(i: int, cfg: BandConfig, inq, outq, fabric_shared: bool = False) -> 
                  on_spot=lambda s: outq.put(("spot", i, s)), fabric_shared=fabric_shared)
     if cfg.rows:
         sk.on_frames = RowMaker(sk, lambda px: outq.put(("row", i, px)))
+    ring = _Ring(cap, ring_name)
     last = 0.0
+    at = 0
     while True:
         try:
-            x = inq.get(timeout=2.0)
+            end = inq.get(timeout=2.0)
         except queue.Empty:
             if parent is not None and not parent.is_alive():   # main process killed: don't linger
+                ring.close()
                 return
             continue
-        if x is None:
+        if end is None:
             break
-        sk.process(x)
+        # The samples are copied out first, and only then is the read position given back (after the skimming):
+        # the main process writes over a part of the ring only once the worker has said it is done with it.
+        for x in ring.take(at, end):
+            sk.process(x)
+        at = end
+        ring.read[0] = at
         outq.put(("prog", i, sk.now))
         if sk.now - last >= 1.0:
             last = sk.now
             outq.put(("snap", i, sk.now, channel_rows(sk)))
     sk.flush()
+    ring.close()
     outq.put(("snap", i, sk.now, channel_rows(sk)))
     outq.put(("done", i, len(sk.spots)))
 
@@ -98,13 +150,16 @@ class ParallelSkimmer:
         ctx = mp.get_context("spawn")
         self.bands = [BandState(c) for c in configs]
         self.on_spot, self.on_row, self.on_channels = on_spot, on_row, on_channels
-        depth = max(4, int(queue_s / block_s))
-        self.inqs = [ctx.Queue(maxsize=depth) for _ in configs]
+        # each band's ring holds queue_s seconds (and at least a few blocks)
+        self.rings = [_Ring(max(int(queue_s * c.fs), int(4 * block_s * c.fs), 1)) for c in configs]
+        self.written = [0] * len(configs)
+        self.inqs = [ctx.Queue() for _ in configs]          # the ends of what is written: small, and few
         self.outq = ctx.Queue()
         # with more than one band, every band can use a PolarFire board's channelizer in turn
         shared = len(configs) > 1
-        self.procs = [ctx.Process(target=_worker, args=(i, c, self.inqs[i], self.outq, shared), daemon=True)
-                      for i, c in enumerate(configs)]
+        self.procs = [ctx.Process(target=_worker, args=(i, c, r.shm.name, r.cap, self.inqs[i], self.outq, shared),
+                                  daemon=True)
+                      for i, (c, r) in enumerate(zip(configs, self.rings))]
         for p in self.procs:
             p.start()
         self._done = set()
@@ -112,21 +167,23 @@ class ParallelSkimmer:
 
     def feed(self, blocks: list[np.ndarray]) -> None:
         for i, (b, x) in enumerate(zip(self.bands, blocks)):
+            ring = self.rings[i]
             b.sent_s += len(x) / b.config.fs
-            x = np.ascontiguousarray(x, dtype=np.complex64)
-            if not self.drop:
-                while True:
-                    try:
-                        self.inqs[i].put(x, timeout=0.1)
-                        break
-                    except queue.Full:
-                        self.poll()            # keep draining results while we wait
-                continue
-            try:
-                self.inqs[i].put_nowait(x)
-            except queue.Full:
-                b.dropped += 1
-                b.dropped_s += len(x) / b.config.fs
+            for at in range(0, len(x), ring.cap):           # a block longer than the ring goes in pieces
+                part = x[at:at + ring.cap]
+                n = len(part)
+                if not self.drop:
+                    while self.written[i] + n - int(ring.read[0]) > ring.cap:
+                        if not self.procs[i].is_alive():
+                            raise RuntimeError(f"the {b.config.name} worker stopped")
+                        self.poll(timeout=0.01)    # keep draining results while we wait
+                elif self.written[i] + n - int(ring.read[0]) > ring.cap:
+                    b.dropped += 1
+                    b.dropped_s += n / b.config.fs
+                    continue
+                ring.put(self.written[i], part)
+                self.written[i] += n
+                self.inqs[i].put(self.written[i])
 
     def poll(self, timeout: float = 0.0) -> None:
         """Handle every message waiting from the workers."""
@@ -169,6 +226,9 @@ class ParallelSkimmer:
             p.join(timeout=max(0.1, end - time.monotonic()))
             if p.is_alive():
                 p.terminate()
+        for r in self.rings:
+            r.close(unlink=True)
+        self.rings = []
 
     def status(self) -> str:
         return "  ".join(f"{b.config.name}: {b.behind_s:.1f} s behind, {b.dropped} dropped" for b in self.bands)
