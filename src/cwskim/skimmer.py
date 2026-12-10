@@ -127,10 +127,20 @@ class Skimmer:
         return self.frames / self.stft.frame_rate
 
     def process(self, iq: np.ndarray) -> None:
-        p = self.stft.process(iq)
-        if not len(p):
-            return
-        self._push(p)
+        # With the fabric, its frames go straight into the ring (one pass over each, not two), and the channels
+        # read their bins from there; a display hook (on_frames) still gets the frames as an array.
+        got = None if self.on_frames else self.stft.process_ring(iq, self._ring, self._sums, self._pos, self._filled)
+        if got is not None:
+            m, self._pos, self._filled = got
+            if not m:
+                return
+            start = self._pos - m
+            p = self._ring[start:self._pos] if start >= 0 else self._ring[np.arange(start, self._pos)]
+        else:
+            p = self.stft.process(iq)
+            if not len(p):
+                return
+            self._push(p)
         if accel is not None:            # the same mean, from the running sums: no pass over the ring
             self.noise_power = float(np.median(self._sums[self.usable])) / self._filled
         else:

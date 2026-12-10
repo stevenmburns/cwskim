@@ -102,3 +102,15 @@ class Stft:
         frames = buf[idx] * self.window
         spec = np.fft.fftshift(np.fft.fft(frames, axis=1), axes=1) * self.scale
         return (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+
+    def process_ring(self, iq: np.ndarray, ring: np.ndarray, sums: np.ndarray, pos: int,
+                     filled: int) -> tuple[int, int, int] | None:
+        """With the fabric only: feed samples and put the new frames straight into a history ring of a row per
+        frame, and each bin's running sum, as accel.ring_push would. Returns (frames, pos, filled), or None (and
+        feeds nothing) where it can't: without the fabric, or with more new frames than the ring holds."""
+        if self._fabric is None or not hasattr(self._fabric, "process_ring"):
+            return None
+        iq = np.asarray(iq, dtype=np.complex64)
+        if self._fabric.frames_for(len(iq)) > len(ring):
+            return None
+        return self._fabric.process_ring(iq, self._fabric_scale, ring, sums, pos, filled)
