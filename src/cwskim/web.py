@@ -51,11 +51,18 @@ class RowMaker:
         self.acc = [x[full:]]
 
 
+def farnsworth_wpm(dec) -> int:
+    """The effective speed, rounded, if the gaps make it clearly slower than the characters (code
+    practice: 15 WPM characters spaced out to 10 WPM); else 0."""
+    eff = dec.effective_wpm
+    return round(eff) if eff <= dec.wpm - 2 else 0
+
+
 def channel_rows(sk: Skimmer, width: int = 70) -> list[list]:
-    """[freq kHz, WPM, SNR in 500 Hz, call, recent text] for each channel worth showing."""
+    """[freq kHz, WPM, SNR in 500 Hz, call, recent text, Farnsworth WPM or 0] for each channel worth showing."""
     enbw = 10 * math.log10(sk.stft.enbw_hz / 500)
     return [[round((sk.center_hz + c.offset_hz) / 1e3, 2), round(c.decoder.wpm), round(c.decoder.snr_db + enbw),
-             c.call, " ".join(c.text.split())[-width:]]
+             c.call, " ".join(c.text.split())[-width:], farnsworth_wpm(c.decoder)]
             for c in sorted(sk.channels.values(), key=lambda c: c.offset_hz)
             if c.decoder.valid and not c.junk and c.text.strip()]
 
@@ -242,7 +249,7 @@ function addRow(b, data) {
 function showChannels(b, ch) {
   b.labels.innerHTML = ''; b.tbody.innerHTML = '';
   const W = b.cv.clientWidth, lanes = [-1e9, -1e9, -1e9];      // right edge of the last tag in each lane, px
-  for (const [f, wpm, snr, call, text] of ch) {
+  for (const [f, wpm, snr, call, text, eff] of ch) {
     const xf = (f - b.lo)/(b.hi - b.lo), x = (xf*100) + '%';
     const tick = document.createElement('i'); tick.style.left = x; b.labels.appendChild(tick);
     if (call) {
@@ -253,7 +260,8 @@ function showChannels(b, ch) {
       lanes[lane] = left + w; s.style.top = (10 + 17*lane) + 'px';
     }
     const tr = document.createElement('tr');
-    for (const [cls, v] of [['', f.toFixed(1)], ['', wpm + ' WPM'], ['', snr + ' dB'], ['call', call || ''], ['text', text]]) {
+    const speed = (eff ? wpm + '/' + eff : wpm) + ' WPM';      // 15/10 WPM: Farnsworth spacing
+    for (const [cls, v] of [['', f.toFixed(1)], ['', speed], ['', snr + ' dB'], ['call', call || ''], ['text', text]]) {
       const td = document.createElement('td'); td.className = cls; td.textContent = v; tr.appendChild(td); }
     b.tbody.appendChild(tr);
   }
