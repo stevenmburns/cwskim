@@ -329,16 +329,27 @@ py::array_t<float> percentile_rows(py::array_t<float> a, double q) {
 }
 
 // Skimmer._push, keeping each bin's sum: write a block of frames (rows of p) into
-// the ring of the last H frames (one row per bin), overwriting the oldest, and
+// the ring of the last H frames (one row per frame), overwriting the oldest, and
 // add each frame to its bin's sum, less the frame it replaces. The noise level is
 // then the median of sums / filled, without reading the whole ring (8 MB at
 // 192 ksps, four times the U54s' L2) on every block. Sums are in double, so the
-// running total doesn't drift. Returns (pos, filled).
+// running total doesn't drift. A frame is one contiguous row: with a row per bin
+// instead, each frame touched a page per two bins, and the page walks made this
+// the board's second costliest step. Returns (pos, filled).
+void ring_row(float* slot, double* sum, const float* row, int bins, bool full, float scale) {
+    for (int b = 0; b < bins; ++b) {
+        const float v = row[b] * scale;
+        if (full) sum[b] -= slot[b];
+        slot[b] = v;
+        sum[b] += v;
+    }
+}
+
 std::pair<int, int> ring_push(py::array_t<float, py::array::c_style> ring, py::array_t<double, py::array::c_style> sums,
                               int pos, int filled, py::array_t<float, py::array::c_style | py::array::forcecast> p) {
-    if (ring.ndim() != 2 || p.ndim() != 2 || p.shape(1) != ring.shape(0) || sums.size() != ring.shape(0))
-        throw std::invalid_argument("shapes: ring (bins, H), sums (bins,), p (frames, bins)");
-    const int bins = static_cast<int>(ring.shape(0)), H = static_cast<int>(ring.shape(1));
+    if (ring.ndim() != 2 || p.ndim() != 2 || p.shape(1) != ring.shape(1) || sums.size() != ring.shape(1))
+        throw std::invalid_argument("shapes: ring (H, bins), sums (bins,), p (frames, bins)");
+    const int H = static_cast<int>(ring.shape(0)), bins = static_cast<int>(ring.shape(1));
     int m = static_cast<int>(p.shape(0));
     const float* src = p.data() + static_cast<size_t>(std::max(0, m - H)) * bins;   // only the last H frames matter
     m = std::min(m, H);
@@ -346,25 +357,65 @@ std::pair<int, int> ring_push(py::array_t<float, py::array::c_style> ring, py::a
     double* sum = sums.mutable_data();
     {
         py::gil_scoped_release release;
-        constexpr int TILE = 16;                 // bins per pass: one cache line of each frame
-        for (int b0 = 0; b0 < bins; b0 += TILE) {
-            const int b1 = std::min(bins, b0 + TILE);
-            int c = pos, f = filled;
-            for (int j = 0; j < m; ++j) {
-                const float* row = src + static_cast<size_t>(j) * bins;
-                const bool full = f == H;
-                for (int b = b0; b < b1; ++b) {
-                    float& slot = r[static_cast<size_t>(b) * H + c];
-                    if (full) sum[b] -= slot;
-                    slot = row[b];
-                    sum[b] += row[b];
-                }
-                if (!full) ++f;
-                if (++c == H) c = 0;
-            }
+        int c = pos, f = filled;
+        for (int j = 0; j < m; ++j) {
+            ring_row(r + static_cast<size_t>(c) * bins, sum, src + static_cast<size_t>(j) * bins, bins, f == H, 1.0f);
+            if (f < H) ++f;
+            if (++c == H) c = 0;
         }
     }
     return {(pos + m) % H, std::min(H, filled + m)};
+}
+
+// decoder.percentile_cols: each column's q-th percentile over the rows of a (frames, bins), as percentile_rows
+// computes it for rows; only the columns in cols when given. The rows may be strided (every second frame of the
+// skimmer's ring). Columns are gathered a tile at a time, a few cache lines of each row, so the reads stay sequential.
+py::array_t<float> percentile_cols(py::array_t<float> a, double q, py::object cols_in) {
+    if (a.ndim() != 2) throw std::invalid_argument("a must be 2-D");
+    if (a.strides(1) != static_cast<py::ssize_t>(sizeof(float))) throw std::invalid_argument("a's rows must be contiguous");
+    const py::ssize_t n = a.shape(0), bins = a.shape(1), rs = a.strides(0) / static_cast<py::ssize_t>(sizeof(float));
+    const bool every = cols_in.is_none();
+    py::array_t<int64_t, py::array::c_style | py::array::forcecast> cols;
+    if (!every) cols = py::array_t<int64_t, py::array::c_style | py::array::forcecast>::ensure(cols_in);
+    if (!every && (!cols || cols.ndim() != 1)) throw std::invalid_argument("cols must be None or 1-D integers");
+    const int64_t* cp = every ? nullptr : cols.data();
+    const py::ssize_t nc = every ? bins : cols.size();
+    for (py::ssize_t i = 0; !every && i < nc; ++i)
+        if (cp[i] < 0 || cp[i] >= bins) throw std::out_of_range("column out of range");
+    py::array_t<float> out(nc);
+    float* o = out.mutable_data();
+    if (!n) {
+        std::fill(o, o + nc, 0.0f);
+        return out;
+    }
+    const float* base = a.data();
+    const double pos = q / 100 * static_cast<double>(n - 1);
+    const py::ssize_t lo = static_cast<py::ssize_t>(std::floor(pos));
+    const py::ssize_t hi = std::min(lo + 1, n - 1);
+    const float t = static_cast<float>(pos - static_cast<double>(lo));
+    {
+        py::gil_scoped_release release;
+        constexpr py::ssize_t TILE = 64;
+        std::vector<float> tile(static_cast<size_t>(TILE * n));
+        for (py::ssize_t c0 = 0; c0 < nc; c0 += TILE) {
+            const py::ssize_t w = std::min(TILE, nc - c0);
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const float* row = base + i * rs;
+                if (every)
+                    for (py::ssize_t k = 0; k < w; ++k) tile[k * n + i] = row[c0 + k];
+                else
+                    for (py::ssize_t k = 0; k < w; ++k) tile[k * n + i] = row[cp[c0 + k]];
+            }
+            for (py::ssize_t k = 0; k < w; ++k) {
+                float* v = tile.data() + k * n;
+                std::nth_element(v, v + lo, v + n);
+                const float x = v[lo];
+                const float y = hi == lo ? x : *std::min_element(v + lo + 1, v + n);
+                o[c0 + k] = x + t * (y - x);
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace
@@ -623,6 +674,8 @@ PYBIND11_MODULE(_accel, m) {
 #endif
     m.def("percentile_rows", &percentile_rows, py::arg("a"), py::arg("q"),
           "Each row's q-th percentile (linear interpolation), as decoder.percentile_rows.");
+    m.def("percentile_cols", &percentile_cols, py::arg("a"), py::arg("q"), py::arg("cols") = py::none(),
+          "Each column's q-th percentile over the rows (cols: only those columns).");
     m.def("ring_push", &ring_push, py::arg("ring"), py::arg("sums"), py::arg("pos"), py::arg("filled"), py::arg("p"),
           "Skimmer._push, keeping each bin's sum: returns (pos, filled).");
     m.def("split_log", &split_log, py::arg("values"), py::arg("first") = 1, py::arg("last") = 0,

@@ -19,7 +19,7 @@ import numpy as np
 from .accel import accel
 from .bandplan import digital_windows
 from .channelizer import Stft
-from .decoder import CwDecoder, percentile_rows
+from .decoder import CwDecoder, percentile_cols
 from .spotter import CallTracker, Spot, SpotFilter, is_call, truncation
 
 
@@ -92,9 +92,9 @@ class Skimmer:
         self.all_calls = all_calls
         self.on_text = on_text
         self.on_frames = on_frames          # every new block of FFT powers, for displays
-        # The last history_s of FFT powers, one row per bin (so each bin's frames are
-        # contiguous for the percentiles in detect), as a ring: column _pos is next.
-        self._ring = np.zeros((self.stft.n, self.hist_frames), dtype=np.float32)
+        # The last history_s of FFT powers, one row per frame, as a ring: row _pos is next. (A row per bin made each
+        # frame's writes touch a page per two bins, which on the board cost more than the FFTs.)
+        self._ring = np.zeros((self.hist_frames, self.stft.n), dtype=np.float32)
         self._filled = 0
         self._pos = 0
         self._sums = np.zeros(self.stft.n)            # each bin's sum over the ring (with accel)
@@ -134,7 +134,7 @@ class Skimmer:
         if accel is not None:            # the same mean, from the running sums: no pass over the ring
             self.noise_power = float(np.median(self._sums[self.usable])) / self._filled
         else:
-            self.noise_power = float(np.median(self._ring[self.usable, :self._filled].mean(axis=1)))
+            self.noise_power = float(np.median(self._ring[:self._filled, self.usable].mean(axis=0)))
         noise_rms = np.sqrt(self.noise_power)
         self.frames += len(p)
         if self.on_frames:
@@ -155,29 +155,29 @@ class Skimmer:
         p = p[-n:]
         m = len(p)
         first = min(m, n - self._pos)
-        self._ring[:, self._pos:self._pos + first] = p[:first].T
-        self._ring[:, :m - first] = p[first:].T
+        self._ring[self._pos:self._pos + first] = p[:first]
+        self._ring[:m - first] = p[first:]
         self._pos = (self._pos + m) % n
         self._filled = min(n, self._filled + m)
 
     def _bin_history(self, k: int) -> np.ndarray:
         """One bin's frames in the ring, oldest first."""
-        row = self._ring[k]
+        col = self._ring[:, k]
         if self._filled < self.hist_frames:
-            return row[:self._filled].copy()
-        return np.concatenate([row[self._pos:], row[:self._pos]])
+            return col[:self._filled].copy()
+        return np.concatenate([col[self._pos:], col[:self._pos]])
 
     # --- detection -------------------------------------------------------
     def detect(self) -> None:
         # Frame order doesn't matter here, and every second frame is enough: a dit at 40 WPM is still three of
         # them, and it halves the board's work (the percentiles over thousands of bins are its costliest step).
-        h = self._ring[:, :self._filled:2]
-        p90 = percentile_rows(h, 90)
+        h = self._ring[:self._filled:2]
+        p90 = percentile_cols(h, 90)
         floor = float(np.median(p90[self.usable]))
         cand = self.allowed & (p90 > floor * 10 ** (self.detect_db / 10))
         # the 10th percentile only where it can matter: a few bins, not thousands
         idx = np.flatnonzero(cand)
-        cand[idx] = p90[idx] > percentile_rows(h[idx], 10) * 10 ** (self.keyed_db / 10)
+        cand[idx] = p90[idx] > percentile_cols(h, 10, idx) * 10 ** (self.keyed_db / 10)
         # local maxima only (within +-2 bins)
         padded = np.pad(p90, 2, constant_values=0)
         local_max = np.ones(self.stft.n, dtype=bool)

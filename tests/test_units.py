@@ -496,6 +496,26 @@ def test_percentile_rows_matches_numpy():
             assert np.allclose(percentile_rows(a, q), np.percentile(a, q, axis=1), rtol=1e-6, atol=0)
 
 
+def test_percentile_cols_matches_numpy():
+    """Columns of every second row (the skimmer's ring), all of them or a few, with C++ and without."""
+    from cwskim import decoder
+    rng = np.random.default_rng(3)
+    for n in (1, 2, 7, 250, 501):
+        ring = rng.random((n, 300)).astype(np.float32)
+        h = ring[::2]
+        cols = np.array([299, 0, 64, 65, 7])
+        for q in (10, 90):
+            want = np.percentile(h, q, axis=0)
+            assert np.allclose(decoder.percentile_cols(h, q), want, rtol=1e-6, atol=0)
+            assert np.allclose(decoder.percentile_cols(h, q, cols), want[cols], rtol=1e-6, atol=0)
+            assert decoder.percentile_cols(h, q, cols[:0]).shape == (0,)
+            saved, decoder.accel = decoder.accel, None
+            try:
+                assert np.allclose(decoder.percentile_cols(h, q, cols), want[cols], rtol=1e-6, atol=0)
+            finally:
+                decoder.accel = saved
+
+
 def test_otsu_matches_the_loop_it_replaced():
     from cwskim.decoder import otsu
     rng = np.random.default_rng(1)
