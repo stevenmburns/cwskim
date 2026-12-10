@@ -706,3 +706,42 @@ def test_stft_without_the_fabric_uses_the_cpu():
     from cwskim.channelizer import Stft
     assert Stft(192000.0).backend in ("accel", "numpy")
     assert Stft(192000.0, fabric=False).backend in ("accel", "numpy")
+
+
+def test_tu_and_cq_run_into_a_call_come_apart():
+    # 20 m CWT, 9 Dec 2026: runners' "TU N5EE" and "CQ N7US" sent fast
+    from cwskim.spotter import unglue
+    assert unglue("TUN5EE") == ["TU", "N5EE"]
+    assert unglue("TUK4RUM5NN") == ["TU", "K4RUM", "5NN"]
+    assert unglue("CQN7US") == ["CQ", "N7US"]
+    assert unglue("TU5EE") == ["TU5EE"]             # Ivory Coast: TU then a digit
+    assert unglue("CQ3W") == ["CQ3W"]               # Portugal: CQ then a digit
+    assert unglue("TUTU") == ["TUTU"]
+    assert spots_from("TU N7US CQN7US CQN7US CQ N7US ") == {"N7US"}
+
+
+def test_roger_run_into_a_call_copied_here_comes_apart():
+    tr = CallTracker(hold_s=0)
+    got = tr.add_text("CQ N4ZZ CQ N4ZZ RN4ZZ CQ N4ZZ RN4ZZ CQ N4ZZ ", 0)
+    got += tr.flush(5)
+    assert got == [("N4ZZ", "CQ")]
+    assert not tr.seen.get("RN4ZZ")
+    # but R then a call nobody here has sent stays one call: RN4ZZ may be a Russian
+    tr = CallTracker(hold_s=0)
+    assert tr.add_text("CQ RN4ZZ CQ RN4ZZ ", 0) == [("RN4ZZ", "CQ")]
+
+
+def test_roger_variant_never_wins_over_the_call():
+    tr = CallTracker(hold_s=15)
+    tr.add_text("CQ RW8FJ CQ RW8FJ ", 0)            # copied with the R first, both times
+    tr.add_text("CQ W8FJ CQ W8FJ CQ W8FJ ", 5)
+    assert tr.due(30) == [("W8FJ", "CQ")]
+
+
+def test_spot_filter_drops_a_roger_variant_but_not_the_call():
+    f = SpotFilter(hold_s=600, near_hz=500)
+    assert f.accept(Spot(0, 14027500, "RN4ZZ", 10, 30, "CQ"))
+    assert f.accept(Spot(30, 14027500, "N4ZZ", 10, 30, "CQ"))     # the real one, after
+    f = SpotFilter(hold_s=600, near_hz=500)
+    assert f.accept(Spot(0, 14027500, "N4ZZ", 10, 30, "CQ"))
+    assert not f.accept(Spot(30, 14027500, "RN4ZZ", 10, 30, "CQ"))
