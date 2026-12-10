@@ -101,7 +101,8 @@ int main(int argc, char **argv)
 
     // ---- the registers
     const std::uint32_t params = reg(RegParams);
-    if (!check(params == (v.log2n | 18u << 8 | 2u << 16), "PARAMS says LOG2N " + std::to_string(params & 0xFF) + ", IN_W 18, KEEP 2, as the vectors need")) return 1;
+    // bits 31 to 24: the bands sharing the channelizer (0 in a build from before them); this test uses whichever BAND is set
+    if (!check((params & 0xFFFFFF) == (v.log2n | 18u << 8 | 2u << 16), "PARAMS says LOG2N " + std::to_string(params & 0xFF) + ", IN_W 18, KEEP 2, as the vectors need, and " + std::to_string(params >> 24) + " bands")) return 1;
     reg(RegHop) = 123;
     check(reg(RegHop) == 123, "HOP reads back");
     reg(RegWinAddr) = 5;
