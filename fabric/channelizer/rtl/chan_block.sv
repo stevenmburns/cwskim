@@ -11,15 +11,21 @@
 //   0x1000  powers    read only. A beat takes the next power (float32, a frame of N from -fs/2 up). With none ready
 //                     for TIMEOUT clocks it returns 0 and sets UNDERFLOW; read a frame when STATUS.READY says one is.
 //   0x2000  registers single words:
-//             +0x00 CONTROL   write 1 to bit 0: reset the channelizer (frames, the sample pairing, the flags);
-//                             the window and the hop are kept
+//             +0x00 CONTROL   write 1 to bit 0: reset the channelizer (frames, the sample pairing, the flags,
+//                             every band's stream); the window, the hop and BAND are kept. Write 1 to bit 1: reset
+//                             the stream of the band BAND names, and no other's
 //             +0x04 HOP       samples between frames (read and write)
 //             +0x08 WIN_ADDR  the next window coefficient to write (read and write)
 //             +0x0C WIN_DATA  write: coefficient WIN_ADDR = the low 18 bits, round(2^16 w); WIN_ADDR goes up by one
 //             +0x10 STATUS    bit 0 READY (a frame of powers is waiting), bit 1 UNDERFLOW (sticky; write 1 to clear),
 //                             bit 2 PAIRED (no imaginary part is awaited: the sample stream is between samples)
 //             +0x14 FRAMES    frames whose last power has been read, since reset (wraps)
-//             +0x18 PARAMS    LOG2N in bits 7 to 0, IN_W in bits 15 to 8, KEEP in bits 23 to 16
+//             +0x18 PARAMS    LOG2N in bits 7 to 0, IN_W in bits 15 to 8, KEEP in bits 23 to 16, BANDS in bits 31 to
+//                             24 (0 in a build from before bands)
+//             +0x1C BAND      the band the next samples belong to, 0 to BANDS - 1 (read and write). Each band has
+//                             its own stream of samples, kept in the framer: change it between samples, and only
+//                             once the powers of every frame of the last band have been read, since the powers of
+//                             all bands come out of the one power window in the order their frames were due
 //   0x3000  nothing: DECERR
 //
 // Bursts must be 32 bits wide (AxSIZE 2), INCR or FIXED, one at a time in each direction; another size or a WRAP
@@ -32,7 +38,9 @@ module chan_block #(
     parameter int IN_W    = 18,
     parameter int KEEP    = 2,
     parameter int IdBits  = 9,
-    parameter int TIMEOUT = 64
+    parameter int TIMEOUT = 64,
+    parameter int BANDS   = 8,
+    localparam int BW     = BANDS > 1 ? $clog2(BANDS) : 1
 ) (
     input  logic              aclk,
     input  logic              aresetn,
@@ -95,9 +103,11 @@ module chan_block #(
     logic                   framer_overrun, power_overrun;   // cannot happen behind this window (flow control)
     logic [LOG2N-1:0]       win_wa;                          // the address of the coefficient on win_data
     logic                   r_underflow;                     // a power read found none for TIMEOUT clocks
+    logic [BW-1:0]          band;
+    logic                   band_rst;
 
-    channelizer #(.LOG2N(LOG2N), .IN_W(IN_W), .KEEP(KEEP), .HOP_W(HOP_W)) u_chan (
-        .clk(aclk), .rst, .s_valid, .s_ready, .s_re, .s_im(IN_W'(wdata)), .hop, .win_we, .win_addr(win_wa), .win_data,
+    channelizer #(.LOG2N(LOG2N), .IN_W(IN_W), .KEEP(KEEP), .HOP_W(HOP_W), .BANDS(BANDS)) u_chan (
+        .clk(aclk), .rst, .band, .band_rst, .s_valid, .s_ready, .s_re, .s_im(IN_W'(wdata)), .hop, .win_we, .win_addr(win_wa), .win_data,
         .p_valid, .p_ready, .p_data, .p_last, .framer_overrun, .power_overrun
     );
     assign s_re = re_q;
@@ -126,9 +136,10 @@ module chan_block #(
         if (!aresetn) begin
             aw_active <= 1'b0; b_pending <= 1'b0; w_bad <= 1'b0; aw_kind <= '0; aw_reg <= '0; bid_q <= '0; bresp_q <= Okay;
             have_re <= 1'b0; re_q <= '0; hop <= HOP_W'(960); win_addr <= '0; win_we <= 1'b0; win_data <= '0; soft_rst <= 1'b0;
-            underflow <= 1'b0; win_wa <= '0;
+            underflow <= 1'b0; win_wa <= '0; band <= '0; band_rst <= 1'b0;
         end else begin
             soft_rst   <= 1'b0;
+            band_rst   <= 1'b0;
             win_we <= 1'b0;
             if (b_pending && bready) b_pending <= 1'b0;
             if (awvalid && awready) begin
@@ -147,7 +158,10 @@ module chan_block #(
                             have_re <= !have_re;
                         end
                         KRegs: case (aw_reg)
-                            6'd0: if (wdata[0]) soft_rst <= 1'b1;
+                            6'd0: begin
+                                if (wdata[0]) soft_rst <= 1'b1;
+                                if (wdata[1]) band_rst <= 1'b1;
+                            end
                             6'd1: hop <= wdata[HOP_W-1:0];
                             6'd2: win_addr <= wdata[LOG2N-1:0];
                             6'd3: begin
@@ -157,6 +171,7 @@ module chan_block #(
                                 win_addr <= win_addr + 1'b1;
                             end
                             6'd4: if (wdata[1]) underflow <= 1'b0;
+                            6'd7: if (BANDS > 1 && wdata < 32'(BANDS)) band <= wdata[BW-1:0];
                             default: ;
                         endcase
                         default: ;
@@ -208,7 +223,8 @@ module chan_block #(
             6'd2: return 32'(win_addr);
             6'd4: return {29'd0, !have_re, underflow, p_valid};
             6'd5: return frames;
-            6'd6: return {8'd0, 8'(KEEP), 8'(IN_W), 8'(LOG2N)};
+            6'd6: return {8'(BANDS), 8'(KEEP), 8'(IN_W), 8'(LOG2N)};
+            6'd7: return 32'(band);
             default: return 32'd0;
         endcase
     endfunction

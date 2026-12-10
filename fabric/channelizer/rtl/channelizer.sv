@@ -18,11 +18,15 @@ module channelizer #(
     parameter int IN_W  = 18,
     parameter int KEEP  = 2,
     parameter int HOP_W = 16,
+    parameter int BANDS = 1,                       // bands sharing it (stft_framer): each its own ring of samples
+    localparam int BW   = BANDS > 1 ? $clog2(BANDS) : 1,
     localparam int FW   = IN_W + KEEP,             // windowed samples, into the FFT
     localparam int W    = FW + LOG2N + 1           // bins
 ) (
     input  logic                   clk,
     input  logic                   rst,
+    input  logic [BW-1:0]          band,            // the band of the samples on s_valid
+    input  logic                   band_rst,        // clears that band's stream, and no other's
     input  logic                   s_valid,
     output logic                   s_ready,         // a sample is taken when s_valid and s_ready are both high
     input  logic signed [IN_W-1:0] s_re,
@@ -55,8 +59,8 @@ module channelizer #(
         else     in_flight <= in_flight + 2'(frame_start) - 2'(frame_read);
     end
 
-    stft_framer #(.LOG2N(LOG2N), .IN_W(IN_W), .WIN_W(18), .WIN_F(16), .KEEP(KEEP), .HOP_W(HOP_W)) u_framer (
-        .clk, .rst, .s_valid(s_valid && s_ready), .s_ready, .s_re, .s_im, .start_ok(in_flight < 2'd2), .frame_start,
+    stft_framer #(.LOG2N(LOG2N), .IN_W(IN_W), .WIN_W(18), .WIN_F(16), .KEEP(KEEP), .HOP_W(HOP_W), .BANDS(BANDS)) u_framer (
+        .clk, .rst, .band, .band_rst, .s_valid(s_valid && s_ready), .s_ready, .s_re, .s_im, .start_ok(in_flight < 2'd2), .frame_start,
         .hop, .win_we, .win_addr, .win_data,
         .f_valid, .f_ready, .f_re, .f_im, .overrun(framer_overrun)
     );
