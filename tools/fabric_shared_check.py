@@ -35,12 +35,15 @@ def frames(x: np.ndarray, shared: bool, seed: int) -> tuple[np.ndarray, dict]:
             break
         out.append(st.process(x[at:at + n]))
         at += n
-    return np.concatenate(out), st._fabric.timing()
+    timing = st._fabric.timing()
+    timing["band"] = st._fabric.band                                # -1: the channelizer has no bands, or not shared
+    return np.concatenate(out), timing
 
 
 def interleaved(xs: list[np.ndarray]) -> list[np.ndarray]:
     """The bands as shared users in one process, fed in turn."""
     sts = [Stft(FS, fabric_shared=True) for _ in xs]
+    print(f"  bands of the channelizer: {sts[0]._fabric.bands}; these users' bands: {[st._fabric.band for st in sts]}")
     rngs = [np.random.default_rng(10 + k) for k in range(len(xs))]
     outs: list[list[np.ndarray]] = [[] for _ in xs]
     ats = [0] * len(xs)
@@ -92,7 +95,7 @@ def main() -> None:
         ok &= same
         waited = timing["lock"]
         print(f"two processes at once: band {k}: {len(got)} frames, {'every power the same' if same else 'DIFFERENT'}"
-              f" (waited {1e3 * waited:.0f} ms for the other in all)")
+              f" (band {timing['band']}, waited {1e3 * waited:.0f} ms for the other in all, DMA {1e3 * timing['dma']:.0f} ms)")
     print("all the same" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

@@ -879,7 +879,10 @@ public:
         // Without shared the first BufBytes of the buffer; shared users each claim a slot of BufBytes after it, so
         // their samples, powers and descriptors are their own and only the DMA chains need the fabric's lock.
         size_t offset = 0;
-        if (shared) offset = BufBytes * static_cast<size_t>(1 + claim_slot());
+        if (shared) {
+            slot_ = claim_slot();
+            offset = BufBytes * static_cast<size_t>(1 + slot_);
+        }
         phys_ = BufPhys + static_cast<uint32_t>(offset);
         buf_ = static_cast<uint32_t*>(map(buf_fd_, BufBytes, "/dev/udmabuf-ddr-c0", static_cast<off_t>(offset)));
         const uint32_t params = w_[RegParams];
@@ -888,11 +891,19 @@ public:
                                      " points, IN_W " + std::to_string((params >> 8) & 0xFF) + ", KEEP " +
                                      std::to_string((params >> 16) & 0xFF) + "; this needs " + std::to_string(n_) +
                                      ", 18 and 2");
+        // A channelizer built with bands (PARAMS bits 31 to 24) keeps each band's samples: shared users then take the
+        // band of their slot and send each sample once. One without them is shared by resetting it for every frame.
+        bands_ = static_cast<int>(params >> 24);
+        banded_ = shared && bands_ > 0;
+        if (banded_ && slot_ >= bands_) {
+            ::flock(win_fd_, LOCK_UN);
+            throw std::runtime_error("all " + std::to_string(bands_) + " bands of the channelizer are in use");
+        }
         // Every event can interrupt (Board/Peripherals.md in PolarFire-Discovery): an event the mask holds back never
         // leaves the controller's queue, and without the mask the controller stops after one copy. The kernel clears
         // only the completion event, so copy() clears any error itself.
         dma_[DmaIntMask] = 0xF;
-        w_[RegHop] = static_cast<uint32_t>(shared ? n_ : hop);
+        w_[RegHop] = static_cast<uint32_t>(shared && !banded_ ? n_ : hop);   // banded: every band's hop is the same
         w_[RegWinAddr] = 0;
         const float* wp = window.data();
         for (int i = 0; i < n_; ++i) {
@@ -901,7 +912,16 @@ public:
             if (q < -(1L << 17) || q >= (1L << 17)) throw std::invalid_argument("window values must be in (-2, 2)");
             w_[RegWinData] = static_cast<uint32_t>(q) & 0x3FFFF;
         }
-        w_[RegControl] = 1;              // a fresh stream: no samples, no frames
+        if (banded_) {
+            // Other bands may be streaming: reset this band's stream alone. Their frames are all read before they give
+            // the fabric back, so a frame waiting now was left by a process that died with the fabric: read it away.
+            for (int k = 0; k < 4 && (w_[RegStatus] & StatusReady); ++k)
+                for (int i = 0; i < n_; ++i) (void)w_[0x1000 / 4];   // each read takes the next power
+            w_[RegBand] = static_cast<uint32_t>(slot_);
+            w_[RegControl] = 2;
+        } else {
+            w_[RegControl] = 1;          // a fresh stream: no samples, no frames
+        }
         w_[RegStatus] = StatusUnderflow;
         if (shared) ::flock(win_fd_, LOCK_UN);
     }
@@ -942,6 +962,9 @@ public:
         return sent_ + m < due_ ? 0 : 1 + (sent_ + m - due_) / hop_;
     }
     bool shared() const { return shared_; }
+    // The channelizer's bands (0 in a build without them), and this user's band (shared, with bands), or -1.
+    int bands() const { return bands_; }
+    int band() const { return banded_ ? slot_ : -1; }
     // Feeds samples and returns the frames they complete, (frames, n) powers times out_scale.
     py::array_t<float> process(py::array_t<cf, py::array::c_style | py::array::forcecast> iq, float out_scale)
     {
@@ -1059,6 +1082,7 @@ private:
             if (have_ == cap) {                          // full: keep what the next frame needs, at the front
                 std::memmove(buf_, buf_ + 2 * start_, static_cast<size_t>(have_ - start_) * 8);
                 have_ -= start_;
+                fed_ -= start_;
                 start_ = 0;
             }
             const long long take = std::min(m - at, cap - have_);
@@ -1083,13 +1107,23 @@ private:
         double t1 = now();
         t_[TLock] += t1 - t0;
         try {
-            w_[RegControl] = 1;
+            // With bands, the fabric has this band's samples up to fed_: send the rest of the frame (hop samples, N
+            // for the first). Without, reset the stream and send the frame's N samples.
+            long long from_sample = start_;
+            if (banded_) {
+                w_[RegBand] = static_cast<uint32_t>(slot_);
+                from_sample = fed_;
+            } else {
+                w_[RegControl] = 1;
+            }
             w_[RegStatus] = StatusUnderflow;
             xfers_.clear();
-            const uint32_t from = phys_ + static_cast<uint32_t>(start_) * 8;
-            for (uint32_t done = 0, bytes = static_cast<uint32_t>(n_) * 8; done < bytes; done += MaxCopy)
+            const uint32_t from = phys_ + static_cast<uint32_t>(from_sample) * 8;
+            const uint32_t bytes = static_cast<uint32_t>(start_ + n_ - from_sample) * 8;
+            for (uint32_t done = 0; done < bytes; done += MaxCopy)
                 xfers_.push_back({from + done, WinSamples, std::min(MaxCopy, bytes - done)});
             chain();
+            fed_ = start_ + n_;
             t0 = now();
             t_[TDma] += t0 - t1;
             wait_ready();
@@ -1157,7 +1191,8 @@ private:
         ++frames_;
     }
     static constexpr unsigned RegControl = 0x2000 / 4, RegHop = 0x2004 / 4, RegWinAddr = 0x2008 / 4,
-                              RegWinData = 0x200C / 4, RegStatus = 0x2010 / 4, RegParams = 0x2018 / 4;
+                              RegWinData = 0x200C / 4, RegStatus = 0x2010 / 4, RegParams = 0x2018 / 4,
+                              RegBand = 0x201C / 4;
     static constexpr uint32_t StatusReady = 1, StatusUnderflow = 2;
     static constexpr uint32_t WinSamples = 0x60020000u, WinPowers = 0x60021000u;
     static constexpr uint32_t BufPhys = 0x88000000u;     // udmabuf-ddr-c0
@@ -1322,6 +1357,10 @@ private:
     // start_, and have_ are stored
     int slot_fd_ = -1;
     long long have_ = 0, start_ = 0;
+    // with bands: this user's band (its slot), and the samples of the slot the fabric has (from the ring's front)
+    int slot_ = 0, bands_ = 0;
+    bool banded_ = false;
+    long long fed_ = 0;
     uint32_t phys_ = BufPhys;                         // the physical address of buf_
 };
 #endif  // __linux__
@@ -1371,6 +1410,8 @@ PYBIND11_MODULE(_accel, m) {
         .def(py::init<py::array_t<float, py::array::c_style | py::array::forcecast>, int, float, bool>(),
              py::arg("window"), py::arg("hop"), py::arg("gain"), py::arg("shared") = false)
         .def_property_readonly("shared", &FabricStft::shared)
+        .def_property_readonly("bands", &FabricStft::bands)
+        .def_property_readonly("band", &FabricStft::band)
         .def("process", &FabricStft::process, py::arg("iq"), py::arg("out_scale"))
         .def("process_ring", &FabricStft::process_ring, py::arg("iq"), py::arg("out_scale"), py::arg("ring"),
              py::arg("sums"), py::arg("pos"), py::arg("filled"))
