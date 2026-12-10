@@ -863,3 +863,16 @@ def test_spot_filter_drops_a_roger_variant_but_not_the_call():
     f = SpotFilter(hold_s=600, near_hz=500)
     assert f.accept(Spot(0, 14027500, "N4ZZ", 10, 30, "CQ"))
     assert not f.accept(Spot(30, 14027500, "RN4ZZ", 10, 30, "CQ"))
+
+
+def test_a_stray_letter_beside_a_short_call_copied_here_isnt_joined_on():
+    # what the 9 Dec CWT recording sent: "N6NT T T N6NT", "CWT N8KH N Q", "CE T N8KH"
+    tr = CallTracker(hold_s=0)
+    got = tr.add_text("CQ N6NT TEST N6NT T T N6NT CQ CWT N6NT E CQ CWT N6NT N Q CWT ", 0)
+    got += tr.flush(5)
+    assert got == [("N6NT", "CQ")]
+    assert not tr.seen.get("N6NTT") and not tr.seen.get("TN6NT") and not tr.seen.get("N6NTE") and not tr.seen.get("N6NTN")
+    # but a call nobody here has copied whole still joins: "K1R M" is K1RM
+    tr = CallTracker(hold_s=0)
+    tr.add_text("CQ K1R M CQ K1R M ", 0)
+    assert tr.seen.get("K1RM")
