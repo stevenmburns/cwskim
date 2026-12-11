@@ -23,5 +23,5 @@ make app         # chan_test and its overlay, in PolarFire-Discovery's build ima
 option puts a block kept outside PolarFire-Discovery on slave 2 of the FIC0 interconnect; `channelizer/board/Makefile`
 says what the folder gives it. The build goes into `build/board` here, not into the submodule.
 
-The submodule follows the branch `fic0-addon` of the fork https://git.polyplex.org/stevenmburns/PolarFire-Discovery,
-which adds `FIC0_ADDON` to Clifford's main. When his main has it, point the submodule back at his repository.
+The submodule follows the main branch of Clifford's repository, https://git.polyplex.org/cjh/PolarFire-Discovery,
+which has had `FIC0_ADDON` since his PR #4.
