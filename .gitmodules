@@ -1,4 +1,4 @@
 [submodule "fabric/PolarFire-Discovery"]
 	path = fabric/PolarFire-Discovery
-	url = https://git.polyplex.org/stevenmburns/PolarFire-Discovery.git
-	branch = fic0-addon
+	url = https://git.polyplex.org/cjh/PolarFire-Discovery.git
+	branch = main
