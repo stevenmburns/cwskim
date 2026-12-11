@@ -1,12 +1,12 @@
 # Makefile: synthesis alone of the channelizer with Libero's Synplify Pro, on the machine that has Libero
-# (Libero/README.md). It reports the resources and Synplify's timing estimate; nothing is placed or programmed.
+# (Libero/README.md in ../../PolarFire-Discovery). It reports the resources and Synplify's timing estimate; nothing is placed or programmed.
 #
 #   make synth                  LOG2N=12, a 100 MHz clock
 #   make synth LOG2N=11 MHZ=125
 #   make report                 the summary of the last run (build/report.txt)
 
-include ../../tools/common.mk
-include ../../Libero/libero.mk
+include ../../PolarFire-Discovery/tools/common.mk
+include ../../PolarFire-Discovery/Libero/libero.mk
 
 LOG2N ?= 12
 MHZ   ?= 100

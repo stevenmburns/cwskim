@@ -1,6 +1,6 @@
 """Writes the FFT's twiddle tables as rtl/fft_twiddle_rom.sv, one ROM per stage and size.
 
-The ROM is generated when a build needs it (test/Makefile, syn/Makefile, ../Board/Makefile with CHAN=yes)
+The ROM is generated when a build needs it (test/Makefile, syn/Makefile, board/Makefile)
 and is not kept in git: 17,000 lines of constants. This script needs only Python 3, so it runs on any
 machine that builds; the model takes `twiddles` from here, so the gateware and the model cannot disagree.
 
@@ -8,7 +8,7 @@ Each stage's table is a `case` in a clocked block, which every tool reads as a R
 Synplify, which puts it in block RAM): no $cos at elaboration, and no memory file to find at run time.
 Stage S of an N-point FFT needs W_N^(k << S) for k < N >> (S + 1).
 
-    python3 model/gen_twiddles.py                  # from Channelizer.hdl/: writes rtl/fft_twiddle_rom.sv
+    python3 model/gen_twiddles.py                  # from fabric/channelizer/: writes rtl/fft_twiddle_rom.sv
     python3 model/gen_twiddles.py --out FILE       # writes FILE instead
 """
 from __future__ import annotations

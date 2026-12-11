@@ -8,12 +8,12 @@
 #
 # Each size builds in its own folder (sim_build/<top>_<LOG2N>). cocotb's Makefiles find their Python
 # through cocotb-config on PATH, so the targets put $(VENV)/bin first on PATH for cocotb.mk. It needs cocotb 2.x and NumPy in the
-# repository's .venv (requirements-cocotb.txt) and Verilator 5.036 or newer on PATH; VENV=... points
+# cwskim repository's .venv (requirements-cocotb.txt) and Verilator 5.036 or newer on PATH; VENV=... points
 # at another virtual environment.
 
 HERE  := $(abspath $(CURDIR))
 HDL   := $(abspath $(HERE)/..)
-ROOT  := $(abspath $(HDL)/..)
+ROOT  := $(abspath $(HDL)/../..)
 VENV  ?= $(ROOT)/.venv
 LOG2N ?= 8
 HOP   ?= 60
