@@ -8,8 +8,8 @@ This folder does the same work in the fabric: IQ samples in, a frame of N float3
 layout cwskim already uses.
 
 On the board it sits behind an AXI4 window on the FIC0 bus (`make board` in `..`, which builds PolarFire-Discovery's base design with `board/` as its FIC0 add-on), and the fabric
-DMA controller streams samples into it and powers out of it, through DDR ([The DMA window](#the-dma-window)). Nothing
-on the board uses it yet; see [What is left for the board](#what-is-left-for-the-board).
+DMA controller streams samples into it and powers out of it, through DDR ([The DMA window](#the-dma-window)). cwskim's `FabricStft` runs its bands through it
+([On the board](#on-the-board)).
 
 | File | What it is |
 |---|---|
@@ -114,8 +114,8 @@ Each bit-exact check was seen to fail when the model's rounding was changed by h
 ## Size and speed
 
 **In the board design** (`make board` in `..`, Libero 2026.1, N = 4096): the
-flow finishes, timing is met in all three corners, and the programming job is exported. The channelizer's share of the
-placed MPFS095T:
+flow finishes, timing is met in all three corners, and the programming job is exported. The table is the first build,
+with one band; the channelizer's share of the placed MPFS095T:
 
 | | Channelizer | Whole design | Of the device's |
 |---|---|---|---|
@@ -125,7 +125,9 @@ placed MPFS095T:
 | 4-input LUTs, fabric and interface | 18,935 (20%) | 34,393 | 93,516 |
 | Flip-flops, fabric and interface | 8,681 (9%) | 19,351 | 93,516 |
 
-The FIC0 clock (125 MHz) has 0.275 ns of slack at the slow corner; the base design alone has 3.89 ns. The worst paths
+The FIC0 clock (125 MHz) has 0.275 ns of slack at the slow corner; the base design alone has 3.89 ns. The build that
+`make board` makes now, with eight bands (`BANDS = 8` in `chan_block`), has 0.218 ns, and the whole design takes 39,402
+LUTs and 24,238 flip-flops (the channelizer's share of it is not broken out). The worst paths
 are in the power stage: Synplify folds the squares' registers into the math blocks, so the 66-bit sum of the two
 squares follows a math block's output in one clock. Another register there would buy back margin, if a later change
 needs it.
@@ -154,16 +156,17 @@ so Libero's compile step stops after synthesis (123 ports, 80 pins); the report 
 Time: 4096 clocks a frame, plus up to two blocks of zeros when frames are far apart. At 100 MHz and 200 frames a second
 that is about 1% busy per receiver.
 
-## What is left for the board
+## On the board
 
-- **Several receivers.** One core can serve many receivers in turn (it is mostly idle), but its drain policy (whole
-  blocks of zeros after each frame) then costs throughput; frames from several receivers back to back avoid the drain.
-- **The software.** A program that loads the window and the hop, then runs two DMA descriptors together: samples from
-  a `u-dma-buf` buffer into `0x6002_0000`, powers from `0x6002_1000` into the cached view of another, as PolarFire-Discovery's
-  `Apps/dsp` streams do. Then cwskim reads those powers in place of `stft_powers`. The receive loop writes the radio's 24-bit
-  samples into the buffer as 18-bit words, two a sample.
-- **Programming the board.** The job is built (`fabric/build/board/job` on the build machine) but not programmed: that
-  uses one of the Flash's programming cycles. The device tree also needs a UIO node for the window, as
-  `Apps/dsp/dsp_window.dtso` gives the DSP port's.
+The board runs the design that `make board` builds, with eight bands. `chan_test` (`../app`) checks it bit for bit
+against the model. cwskim's `FabricStft` (`../../src/cwskim/_accel.cpp`) uses it for the 192 ksps bands at 4096 points:
+the skimmer's processes take turns under a lock, a frame at a time, and each band keeps its own stream of samples in
+the framer (`BAND`, at `0x2000 + 0x1C`). The DMA controller copies the samples in and the powers out, through the cached
+view of a `u-dma-buf` buffer. Other rates, and everything with `CWSKIM_NO_FABRIC=1`, stay on the processor.
+
+Still open:
+
 - **An interrupt.** The window has none; software polls STATUS (bit 0) for a frame. A spare `MSS_INT_F2M` line would
   do, as the DSP port's does.
+- **The drain.** When frames are far apart the framer sends up to two blocks of zeros after a frame, which costs
+  throughput once several bands take turns (not measured).

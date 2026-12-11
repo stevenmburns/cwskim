@@ -167,11 +167,15 @@ takes about half a core and one at 192 ksps about a whole core.
 
 On a PolarFire SoC Discovery Kit whose FPGA holds the channelizer
 ([`fabric/`](fabric/README.md): built into the board with `make board`, its
-overlay loaded with `make load` in `fabric/app`), the first 192 ksps band's short-time FFT runs in the fabric. The
-fabric DMA controller copies the samples in and the powers out. The other
-bands, and every other rate (the fabric does 4096 points only), stay on the
-CPU, and so does everything with `CWSKIM_NO_FABRIC=1`. `Stft.backend` says
-which one a band got.
+overlay loaded with `make load` in `fabric/app`), the 192 ksps bands' short-time
+FFTs run in the fabric. The fabric DMA controller copies the samples in and
+the powers out. With more than one band, the bands take turns with the
+channelizer a frame at a time, each with its own stream of samples in it
+(`CWSKIM_FABRIC_SHARED=1` makes a single band take turns too); while a band
+waits for and holds it, its worker runs at real-time priority
+(`CWSKIM_FABRIC_RT=0` turns that off). Every other rate (the fabric does 4096
+points only) stays on the CPU, and so does everything with
+`CWSKIM_NO_FABRIC=1`. `Stft.backend` says which one a band got.
 
 The fabric takes the samples as 18-bit integers, the HL2's 24-bit values
 without their 6 low bits (its noise floor is still several steps of the 18),
