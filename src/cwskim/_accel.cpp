@@ -841,8 +841,8 @@ py::array_t<float> percentile_cols(py::array_t<float> a, double q, py::object co
 #if defined(__linux__)
 // --- the channelizer in the PolarFire board's fabric ------------------------------
 // FabricStft does stft_powers's work in the FPGA fabric of a PolarFire SoC Discovery Kit whose design has the
-// channelizer (PolarFire-Discovery, Channelizer.hdl; make ref-build CHAN=yes) and whose overlay is loaded
-// (Apps/chan: a UIO device named chan-window). The fabric DMA controller (UIO dma-controller@60010000) copies the
+// channelizer (fabric/channelizer in this repository; make board in fabric) and whose overlay is loaded
+// (fabric/app: a UIO device named chan-window). The fabric DMA controller (UIO dma-controller@60010000) copies the
 // samples from a u-dma-buf buffer into the channelizer's window and each frame's powers back out, through the cached
 // view of the buffer (udmabuf-ddr-c0), which the fabric sees coherently.
 //
@@ -866,7 +866,7 @@ public:
         if (n_ < 16 || (n_ & (n_ - 1))) throw std::invalid_argument("frame length must be a power of two");
         if (hop < 1 || hop > 65535) throw std::invalid_argument("hop must be 1 to 65535");
         if (shared && n_ > 65535) throw std::invalid_argument("shared needs a frame length the HOP register holds");
-        const char* win_what = "the channelizer's window (chan-window: load the overlay, Apps/chan)";
+        const char* win_what = "the channelizer's window (chan-window: load the overlay, fabric/app)";
         if (shared) {
             win_fd_ = open_device(uio("chan-window"), win_what);
             dma_fd_ = open_device(uio("dma-controller@60010000"), "the fabric DMA controller");

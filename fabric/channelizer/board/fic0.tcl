@@ -1,5 +1,5 @@
-# Inserted into script_support/components/FIC_0_PERIPHERALS.tcl before its last lines (make ref-build CHAN=yes): the channelizer
-# (Channelizer.hdl/rtl/chan_top.sv) as an HDL core with an AXI4 slave interface, on slave 2 of FIC0_INITIATOR (16 KB at 0x6002_0000, which
+# Inserted into script_support/components/FIC_0_PERIPHERALS.tcl before its last lines (FIC0_ADDON in PolarFire-Discovery's Board/Makefile):
+# the channelizer (../rtl/chan_top.sv) as an HDL core with an AXI4 slave interface, on slave 2 of FIC0_INITIATOR (16 KB at 0x6002_0000, which
 # the Makefile turns into an AXI4 slave), and on the FIC0 clock and reset, as the DMA controller and the fabric RAM are.
 create_hdl_core -file {hdl/chan_top.sv} -module {chan_top} -library {work} -package {}
 hdl_core_add_bif -hdl_core_name {chan_top} -bif_definition {AXI4:AMBA:AMBA4:slave} -bif_name {AXI_TARGET} -signal_map {\

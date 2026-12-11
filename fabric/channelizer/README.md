@@ -1,13 +1,13 @@
-# Channelizer.hdl: the CW skimmer's short-time FFT, in the fabric
+# fabric/channelizer: the CW skimmer's short-time FFT, in the fabric
 
-The CW skimmer ([cwskim](https://github.com/stevenmburns/cwskim)) splits each receiver's IQ stream into thousands of narrow
-channels with a short-time [FFT](../Acronyms.md#fft): every `hop` samples, a Hann-windowed frame of N samples is transformed,
+The CW skimmer ([cwskim](../../README.md)) splits each receiver's IQ stream into thousands of narrow
+channels with a short-time [FFT](../PolarFire-Discovery/Acronyms.md#fft): every `hop` samples, a Hann-windowed frame of N samples is transformed,
 and the power in each bin, frame after frame, is that channel's envelope. On the board's U54 cores this is the largest
 single cost of the skimmer: about 30% of a core for each receiver at 192 ksps (N = 4096), even in single-precision C++.
 This folder does the same work in the fabric: IQ samples in, a frame of N float32 powers out every `hop` samples, in the
 layout cwskim already uses.
 
-On the board it sits behind an AXI4 window on the FIC0 bus (`make ref-build CHAN=yes` in `../Board`), and the fabric
+On the board it sits behind an AXI4 window on the FIC0 bus (`make board` in `..`, which builds PolarFire-Discovery's base design with `board/` as its FIC0 add-on), and the fabric
 DMA controller streams samples into it and powers out of it, through DDR ([The DMA window](#the-dma-window)). Nothing
 on the board uses it yet; see [What is left for the board](#what-is-left-for-the-board).
 
@@ -84,20 +84,20 @@ Nothing is lost however the two sides are paced. The framer starts a frame only 
 free (at most two frames in flight), and the window holds back the sample that would make a frame due before it can
 start. So the writer of samples must also read powers: a sample burst stalls once two frames are waiting. With the
 DMA controller that is two descriptors running together, one copying samples in from DDR and one copying powers out to
-DDR, as `Apps/dsp`'s streams already do. Into the cached view of a `u-dma-buf` buffer, the copies cost the processor
-almost nothing (`Board/Peripherals.md`, memory section).
+DDR, as PolarFire-Discovery's `Apps/dsp` streams already do. Into the cached view of a `u-dma-buf` buffer, the copies cost the processor
+almost nothing (`Board/Peripherals.md` in `../PolarFire-Discovery`, memory section).
 
 ## Running the tests
 
-They need cocotb 2.x, NumPy and pytest (`test/requirements-cocotb.txt`) in the repository's `.venv`, and Verilator 5.036
+They need cocotb 2.x, NumPy and pytest (`test/requirements-cocotb.txt`) in the cwskim repository's `.venv` (or another, with `VENV=`), and Verilator 5.036
 or newer on `PATH`.
 
 ```sh
-make -C Channelizer.hdl/test                 # everything, a few minutes
-make -C Channelizer.hdl/test fft LOG2N=8     # the FFT alone, at 256 points
-make -C Channelizer.hdl/test chan LOG2N=12 HOP=960
-make -C Channelizer.hdl/test block LOG2N=8 HOP=60   # the DMA window
-make -C Channelizer.hdl/test model           # the model against NumPy
+make -C fabric/channelizer/test                 # everything, a few minutes
+make -C fabric/channelizer/test fft LOG2N=8     # the FFT alone, at 256 points
+make -C fabric/channelizer/test chan LOG2N=12 HOP=960
+make -C fabric/channelizer/test block LOG2N=8 HOP=60   # the DMA window
+make -C fabric/channelizer/test model           # the model against NumPy
 ```
 
 `VENV=/path/to/venv` uses another virtual environment.
@@ -113,7 +113,7 @@ Each bit-exact check was seen to fail when the model's rounding was changed by h
 
 ## Size and speed
 
-**In the board design** (`make ref-build REF_DEMO= REF_HSS=yes CHAN=yes` in `../Board`, Libero 2026.1, N = 4096): the
+**In the board design** (`make board` in `..`, Libero 2026.1, N = 4096): the
 flow finishes, timing is met in all three corners, and the programming job is exported. The channelizer's share of the
 placed MPFS095T:
 
@@ -130,7 +130,7 @@ are in the power stage: Synplify folds the squares' registers into the math bloc
 squares follows a math block's output in one clock. Another register there would buy back margin, if a later change
 needs it.
 
-**Alone** (`make -C Channelizer.hdl/syn synth`, on the machine with Libero; `LOG2N=` and `MHZ=` choose the size and the
+**Alone** (`make -C fabric/channelizer/syn synth`, on the machine with Libero; `LOG2N=` and `MHZ=` choose the size and the
 clock) synthesizes the channelizer with Synplify Pro, for its size and a first estimate. Its top's ports are not pins,
 so Libero's compile step stops after synthesis (123 ports, 80 pins); the report is complete by then.
 
@@ -159,10 +159,10 @@ that is about 1% busy per receiver.
 - **Several receivers.** One core can serve many receivers in turn (it is mostly idle), but its drain policy (whole
   blocks of zeros after each frame) then costs throughput; frames from several receivers back to back avoid the drain.
 - **The software.** A program that loads the window and the hop, then runs two DMA descriptors together: samples from
-  a `u-dma-buf` buffer into `0x6002_0000`, powers from `0x6002_1000` into the cached view of another, as `Apps/dsp`'s
-  streams do. Then cwskim reads those powers in place of `stft_powers`. The receive loop writes the radio's 24-bit
+  a `u-dma-buf` buffer into `0x6002_0000`, powers from `0x6002_1000` into the cached view of another, as PolarFire-Discovery's
+  `Apps/dsp` streams do. Then cwskim reads those powers in place of `stft_powers`. The receive loop writes the radio's 24-bit
   samples into the buffer as 18-bit words, two a sample.
-- **Programming the board.** The job is built (`Board/build/chan/job` on the build machine) but not programmed: that
+- **Programming the board.** The job is built (`fabric/build/board/job` on the build machine) but not programmed: that
   uses one of the Flash's programming cycles. The device tree also needs a UIO node for the window, as
   `Apps/dsp/dsp_window.dtso` gives the DSP port's.
 - **An interrupt.** The window has none; software polls STATUS (bit 0) for a frame. A spare `MSS_INT_F2M` line would

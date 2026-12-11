@@ -29,6 +29,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 140
 src = ["src", "tests"]
+extend-exclude = ["fabric/PolarFire-Discovery"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]

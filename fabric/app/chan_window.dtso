@@ -1,7 +1,7 @@
-// chan_window.dtso: the device tree overlay of the channelizer's DMA window (Channelizer.hdl/rtl/chan_block.sv), the AXI4 slave at 0x6002_0000 (16 KB: samples at +0,
-// powers at +0x1000, registers at +0x2000). It adds a UIO device named chan-window, with no interrupt. Load it only on a design built with CHAN=yes (../../Board): on
+// chan_window.dtso: the device tree overlay of the channelizer's DMA window (../channelizer/rtl/chan_block.sv), the AXI4 slave at 0x6002_0000 (16 KB: samples at +0,
+// powers at +0x1000, registers at +0x2000). It adds a UIO device named chan-window, with no interrupt. Load it only on a design with the channelizer (make board in ..): on
 // another design nothing may answer at this address, or something else does, and an access to an address that no block answers stalls the processor.
-// make load in this folder loads it (with ../common/load_overlay.sh), and /dev/uioN appears.
+// make load in this folder loads it (with Apps/common/load_overlay.sh of ../PolarFire-Discovery), and /dev/uioN appears.
 
 /dts-v1/;
 /plugin/;

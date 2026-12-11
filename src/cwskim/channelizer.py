@@ -9,8 +9,8 @@ Defaults give about 47 Hz bins (Hann: 70 Hz noise bandwidth) and 200 frames a
 second (5 ms), fine enough in time for 50 WPM and in frequency to separate
 stations a couple of hundred Hz apart.
 
-On a PolarFire SoC Discovery Kit whose fabric has the channelizer (the
-PolarFire-Discovery repository: Channelizer.hdl, and the overlay in Apps/chan),
+On a PolarFire SoC Discovery Kit whose fabric has the channelizer (fabric/ in
+this repository: the channelizer, and the overlay in fabric/app),
 one Stft in one process can hand the work to the fabric: see fabric_stft.
 """
 from __future__ import annotations

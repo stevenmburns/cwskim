@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Channelizer.hdl" / "model"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "channelizer" / "model"))
 import channelizer_model as m  # noqa: E402
 
 KEEP = 2

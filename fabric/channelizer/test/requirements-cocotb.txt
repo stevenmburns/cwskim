@@ -1,4 +1,4 @@
-# cocotb tests of Channelizer.hdl (test/Makefile); Verilator 5.036 or newer on PATH as well
+# cocotb tests of fabric/channelizer (test/Makefile); Verilator 5.036 or newer on PATH as well
 cocotb>=2.0
 numpy
 pytest

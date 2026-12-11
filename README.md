@@ -165,10 +165,9 @@ takes about half a core and one at 192 ksps about a whole core.
 
 ### The channelizer in a PolarFire board's fabric
 
-On a PolarFire SoC Discovery Kit whose FPGA holds the channelizer (the
-PolarFire-Discovery repository: `Channelizer.hdl`, built into the board with
-`make ref-build ... CHAN=yes`, its overlay loaded with `make load` in
-`Apps/chan`), the first 192 ksps band's short-time FFT runs in the fabric. The
+On a PolarFire SoC Discovery Kit whose FPGA holds the channelizer
+([`fabric/`](fabric/README.md): built into the board with `make board`, its
+overlay loaded with `make load` in `fabric/app`), the first 192 ksps band's short-time FFT runs in the fabric. The
 fabric DMA controller copies the samples in and the powers out. The other
 bands, and every other rate (the fabric does 4096 points only), stay on the
 CPU, and so does everything with `CWSKIM_NO_FABRIC=1`. `Stft.backend` says

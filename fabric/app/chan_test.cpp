@@ -1,4 +1,4 @@
-// chan_test.cpp tests the channelizer in the fabric (Channelizer.hdl, a design built with CHAN=yes) through its window at 0x6002_0000: the registers, then a stream of samples in
+// chan_test.cpp tests the channelizer in the fabric (../channelizer, in a board design built by ../Makefile) through its window at 0x6002_0000: the registers, then a stream of samples in
 // and powers out, first with the processor's own loads and stores and then with the fabric DMA controller, every power compared bit for bit with the model's (the vectors that
 // tools/export_vectors.py writes).
 //
@@ -8,7 +8,7 @@
 //
 // The window holds a sample back (WREADY low) while two frames wait to be read, and a held write would stall whoever made it, processor or DMA controller. So the test never lets
 // that happen: it sends the samples up to the one that makes the next frame due, waits for that frame (STATUS.READY), reads it, and goes on. At most one frame waits at a time.
-// Samples go in from, and powers out to, the cached view of the u-dma-buf buffer (udmabuf-ddr-c0, at 0x8800_0000), which the fabric DMA sees coherently (Board/Peripherals.md).
+// Samples go in from, and powers out to, the cached view of the u-dma-buf buffer (udmabuf-ddr-c0, at 0x8800_0000), which the fabric DMA sees coherently (Board/Peripherals.md in ../PolarFire-Discovery).
 
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +23,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "../common/dma_controller.hpp"
+#include "dma_controller.hpp"
 
 namespace {
 
