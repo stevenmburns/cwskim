@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -33,10 +34,12 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
@@ -1100,8 +1103,35 @@ private:
             }
         }
     }
+    // While a shared user waits for and holds the fabric it runs at real-time priority (below the radio's receive
+    // thread), so the holder is not preempted mid-frame, spinning on the frame or waiting on the DMA's interrupt, with
+    // every other band queued behind it; the next in line wakes as soon as the lock is given back. Without the right
+    // to (or with CWSKIM_FABRIC_RT=0) nothing changes.
+    struct Urgent {
+        bool on = false;
+        explicit Urgent(bool want)
+        {
+            sched_param sp{};
+            sp.sched_priority = 5;
+            on = want && ::sched_setscheduler(0, SCHED_FIFO, &sp) == 0;
+        }
+        ~Urgent()
+        {
+            if (!on) return;
+            sched_param sp{};
+            ::sched_setscheduler(0, SCHED_OTHER, &sp);
+        }
+    };
+    static bool want_rt()
+    {
+        const char* e = std::getenv("CWSKIM_FABRIC_RT");
+        return !(e && std::string(e) == "0");
+    }
     template <class Sink> void shared_frame(Sink& sink)
     {
+        static const bool rt = want_rt();
+        std::optional<Urgent> urgent;
+        urgent.emplace(rt);
         double t0 = now();
         lock_turn();
         double t1 = now();
@@ -1138,6 +1168,7 @@ private:
             throw;
         }
         ::flock(win_fd_, LOCK_UN);
+        urgent.reset();
         t0 = now();
         read_frame(sink);
         t_[TSink] += now() - t0;
