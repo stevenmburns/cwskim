@@ -82,6 +82,8 @@ class Skimmer:
                  on_frames: Callable[[np.ndarray], None] | None = None, fabric_shared: bool = False):
         # fabric_shared: with other bands, take turns with a PolarFire board's channelizer (channelizer.fabric_stft)
         self.stft = Stft(fs, bin_hz, frame_rate, fabric_shared=fabric_shared)
+        # Seconds spent in each stage of process(), when set to a dict (parallel's CWSKIM_TIMING does)
+        self.stages: dict[str, float] | None = None
         self.center_hz = center_hz
         self.detect_db = detect_db          # signal over the band's noise floor to open a channel
         self.keyed_db = keyed_db            # on/off contrast that marks a keyed signal, not a carrier
@@ -128,8 +130,25 @@ class Skimmer:
         return self.frames / self.stft.frame_rate
 
     def process(self, iq: np.ndarray) -> None:
+        st = self.stages
+        if st is None:
+            self._process(iq)
+            return
+        t0 = time.perf_counter()
+        self._process(iq, st)
+        st["total"] = st.get("total", 0.0) + time.perf_counter() - t0
+
+    def _process(self, iq: np.ndarray, st: dict[str, float] | None = None) -> None:
         # With the fabric, its frames go straight into the ring (one pass over each, not two), and the channels
         # read their bins from there; a display hook (on_frames) still gets the frames as an array.
+        t = time.perf_counter() if st is not None else 0.0
+
+        def lap(stage: str) -> None:
+            nonlocal t
+            now = time.perf_counter()
+            st[stage] = st.get(stage, 0.0) + now - t
+            t = now
+
         got = None if self.on_frames else self.stft.process_ring(iq, self._ring, self._sums, self._pos, self._filled)
         if got is not None:
             m, self._pos, self._filled = got
@@ -142,20 +161,30 @@ class Skimmer:
             if not len(p):
                 return
             self._push(p)
+        if st is not None:
+            lap("stft")
         if accel is not None:            # the same mean, from the running sums: no pass over the ring
             self.noise_power = float(np.median(self._sums[self.usable])) / self._filled
         else:
             self.noise_power = float(np.median(self._ring[:self._filled, self.usable].mean(axis=0)))
         noise_rms = np.sqrt(self.noise_power)
         self.frames += len(p)
+        if st is not None:
+            lap("noise")
         if self.on_frames:
             self.on_frames(p)
+            if st is not None:
+                lap("rows")
         for ch in list(self.channels.values()):
             self._feed(ch, np.sqrt(p[:, ch.bin]), noise_rms)
+        if st is not None:
+            lap("channels")
         self._since_detect += len(p)
         if self._since_detect >= self.detect_every and self._filled >= self.hist_frames // 2:
             self._since_detect = 0
             self.detect()
+            if st is not None:
+                lap("detect")
 
     def _push(self, p: np.ndarray) -> None:
         """Add frames (rows of p) to the ring, overwriting the oldest."""
@@ -268,7 +297,14 @@ class Skimmer:
 
     # --- decoding and spotting -------------------------------------------
     def _feed(self, ch: Channel, amp: np.ndarray, noise_rms: float) -> None:
-        text = ch.decoder.feed(amp, noise_rms)
+        st = self.stages
+        if st is None:
+            text = ch.decoder.feed(amp, noise_rms)
+        else:
+            t = time.perf_counter()
+            text = ch.decoder.feed(amp, noise_rms)
+            st["decode"] = st.get("decode", 0.0) + time.perf_counter() - t
+            st["feeds"] = st.get("feeds", 0.0) + 1
         if not text:
             if not ch.junk:
                 self._spot(ch, ch.tracker.due(self.now))

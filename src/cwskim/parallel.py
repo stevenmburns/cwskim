@@ -16,7 +16,9 @@ can't hold up the rest.
 CWSKIM_TIMING=<seconds> makes each worker report, that often, where its time
 went (printed to stderr): waiting for samples, skimming, and of the skimming,
 how long the thread ran on a core and how long it was ready to run but waited
-for one (Linux's schedstat), and the fabric's lock, DMA and frame waits. Workers start with the "spawn" method, the only one
+for one (Linux's schedstat), the fabric's lock, DMA and frame waits, and the
+skimmer's stages (Skimmer.stages: the STFT, the noise estimate, the channels'
+decoding, detection). Workers start with the "spawn" method, the only one
 Windows has, and the same everywhere else.
 """
 from __future__ import annotations
@@ -102,8 +104,8 @@ class _Timing:
     the thread's time on a core and waiting for one (/proc/thread-self/schedstat, Linux only), and the deltas of the
     fabric's own timing (FabricStft.timing) when the band uses it."""
 
-    def __init__(self, name: str, every: float, fabric):
-        self.name, self.every, self.fabric = name, every, fabric
+    def __init__(self, name: str, every: float, fabric, stages: dict[str, float] | None = None):
+        self.name, self.every, self.fabric, self.stages = name, every, fabric, stages
         self.idle = self.busy = 0.0
         self._mark()
 
@@ -120,6 +122,7 @@ class _Timing:
         self.t0 = time.monotonic()
         self.sched0 = self._sched()
         self.fab0 = dict(self.fabric.timing()) if self.fabric is not None else None
+        self.stages0 = dict(self.stages) if self.stages is not None else None
         self.idle = self.busy = 0.0
 
     def due(self) -> bool:
@@ -136,6 +139,14 @@ class _Timing:
             fab = self.fabric.timing()
             d = {k: fab[k] - self.fab0.get(k, 0) for k in ("lock", "dma", "wait", "convert", "sink") if k in fab}
             out += "; fabric " + " ".join(f"{k} {v:.2f}" for k, v in d.items())
+        if self.stages0 is not None:
+            d = {k: v - self.stages0.get(k, 0.0) for k, v in self.stages.items()}
+            parts = [k for k in ("stft", "noise", "rows", "channels", "detect") if k in d]
+            out += "; stages " + " ".join(f"{k} {d[k]:.2f}" for k in parts)
+            if "total" in d:
+                out += f" (process {d['total']:.2f})"
+            if d.get("feeds"):
+                out += f"; of the channels, decoding {d['decode']:.2f} in {d['feeds']:.0f} channel blocks"
         self._mark()
         return out
 
@@ -162,7 +173,9 @@ def _worker(i: int, cfg: BandConfig, ring_name: str, cap: int, inq, outq, fabric
     last = 0.0
     at = 0
     every = float(os.environ.get("CWSKIM_TIMING") or 0)
-    timing = _Timing(cfg.name, every, getattr(sk.stft, "_fabric", None)) if every > 0 else None
+    if every > 0:
+        sk.stages = {}
+    timing = _Timing(cfg.name, every, getattr(sk.stft, "_fabric", None), sk.stages) if every > 0 else None
     while True:
         t0 = time.monotonic()
         try:
