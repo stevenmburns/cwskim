@@ -316,8 +316,11 @@ public:
     // CwDecoder.feed: decodes a block of amplitudes; returns the new text.
     std::string feed(const farr& amp_in, double noise_rms)
     {
-        const float* a = amp_in.data();
-        const size_t na = static_cast<size_t>(amp_in.size());
+        return feed(amp_in.data(), static_cast<size_t>(amp_in.size()), noise_rms);
+    }
+
+    std::string feed(const float* a, size_t na, double noise_rms)
+    {
         const bool quiet = s_.state == 0 && (s_.frame == 0 || static_cast<double>(s_.run) >= k_.over_s * s_.fr);
         if (quiet && (!snap_ || (s_.n_marks == snap_marks_ &&
                                  static_cast<double>(blocks_.size() * na) > 2 * s_.fr))) {
@@ -541,6 +544,38 @@ private:
     std::vector<std::pair<std::vector<float>, double>> blocks_;   // input since then
     std::vector<std::string> held_;                     // text decoded since then, not yet released
 };
+
+// Skimmer.process's loop over its channels, in one call: each channel's amplitudes (the square root of its bin's
+// power in each frame of p) go to its decoder, as decoder.feed(np.sqrt(p[:, bin]), noise_rms) would send them.
+// Gives (index, text) for the channels that decoded some text. On the board, the Python around each channel's
+// decoder (the column, the square root, the call) cost as much as the decoding itself.
+py::list feed_channels(const py::list& decoders, const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& bins,
+                       const py::array_t<float, py::array::c_style | py::array::forcecast>& p, double noise_rms)
+{
+    if (p.ndim() != 2) throw std::invalid_argument("p: (frames, bins)");
+    const size_t nch = static_cast<size_t>(py::len(decoders));
+    if (bins.ndim() != 1 || static_cast<size_t>(bins.shape(0)) != nch)
+        throw std::invalid_argument("bins: one per decoder");
+    const size_t frames = static_cast<size_t>(p.shape(0)), nb = static_cast<size_t>(p.shape(1));
+    const int64_t* k = bins.data();
+    for (size_t c = 0; c < nch; ++c)
+        if (k[c] < 0 || static_cast<size_t>(k[c]) >= nb) throw std::out_of_range("a bin outside p");
+    std::vector<CwCore*> dec(nch);
+    for (size_t c = 0; c < nch; ++c) dec[c] = &decoders[c].cast<CwCore&>();
+    // Gather by frame (each row of p once, in order), then decode channel by channel.
+    std::vector<float> amp(nch * frames);
+    const float* src = p.data();
+    for (size_t f = 0; f < frames; ++f) {
+        const float* row = src + f * nb;
+        for (size_t c = 0; c < nch; ++c) amp[c * frames + f] = std::sqrt(row[k[c]]);
+    }
+    py::list out;
+    for (size_t c = 0; c < nch; ++c) {
+        std::string text = dec[c]->feed(amp.data() + c * frames, frames, noise_rms);
+        if (!text.empty()) out.append(py::make_tuple(c, py::str(text)));
+    }
+    return out;
+}
 
 // sources.read_iq_wav's conversion of a block of two-channel PCM (16, 24 or 32 bits, little-endian) to IQ, in one
 // pass: on the board NumPy's several passes over 24-bit samples cost a third of skimming a recording. The same
@@ -1419,7 +1454,7 @@ PYBIND11_MODULE(_accel, m) {
              py::arg("frame_rate"), py::arg("dit"), py::arg("min_snr"), py::arg("hist_len"), py::arg("rayleigh_mean"),
              py::arg("smooth_dits"), py::arg("local_dits"), py::arg("floor_frac"), py::arg("floor_noise"),
              py::arg("over_s"), py::arg("over_marks"))
-        .def("feed", &CwCore::feed, py::arg("amp"), py::arg("noise_rms"))
+        .def("feed", py::overload_cast<const farr&, double>(&CwCore::feed), py::arg("amp"), py::arg("noise_rms"))
         .def_property_readonly("fr", &CwCore::fr)
         .def_property_readonly("dit", &CwCore::dit)
         .def_property_readonly("word_dits", &CwCore::word_dits)
@@ -1432,6 +1467,8 @@ PYBIND11_MODULE(_accel, m) {
         .def_property_readonly("run", &CwCore::run)
         .def_property_readonly("n_marks", &CwCore::n_marks)
         .def_property_readonly("symbol", &CwCore::symbol);
+    m.def("feed_channels", &feed_channels, py::arg("decoders"), py::arg("bins"), py::arg("p"), py::arg("noise_rms"),
+          "Skimmer.process's channels in one call: [(index, text)] for those that decoded text");
 #if defined(__linux__)
     m.def("receive_iq", &receive_iq, py::arg("fd"), py::arg("nrx"), py::arg("max_samples"), py::arg("wait_s"),
           py::arg("last_seq"), "HL2Source's receive loop: (samples, lost, gaps, last_seq, packets).");

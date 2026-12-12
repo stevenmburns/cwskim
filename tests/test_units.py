@@ -744,6 +744,87 @@ def test_c_decoder_matches_the_python_one():
         assert len(text.split()) >= 4, text            # decoded something (garbled at low SNR is fine)
 
 
+def test_feed_channels_matches_feeding_each_decoder():
+    """accel.feed_channels (Skimmer's channels in one call) gives each decoder what decoder.feed(np.sqrt(p[:, bin]))
+    would: the same text, block by block, and the same state, on several channels at once, uneven blocks included.
+    Some text has to come out: two silent runs would agree on nothing."""
+    from cwskim import decoder, synth
+    from cwskim.accel import accel
+    if accel is None or not hasattr(accel, "feed_channels"):
+        pytest.skip("cwskim._accel is not built")
+    fr, fs, nb = 200.0, 8000, 64
+    rng = np.random.default_rng(7)
+    bins = np.array([3, 17, 18, 40, 63], dtype=np.int64)
+
+    def amp_of(stations, seed):
+        iq = synth.render(stations, fs, 30.0, seed=seed)
+        return 40 * np.abs(iq.reshape(-1, fs // int(fr)).mean(axis=1)).astype(np.float32)
+
+    noise = amp_of([], 99)
+    p = np.stack([np.roll(noise, 37 * k) for k in range(nb)], axis=1) ** 2     # noise power in every bin
+    for j, k in enumerate(bins):
+        st = [synth.Station(call="K1ABC", offset_hz=0.0, wpm=18 + 4 * j, snr_db=10.0 + 3 * j,
+                            text="CQ CQ DE K1ABC K1ABC K", start_s=0.5 + j, gap_s=30)]
+        p[:, k] = amp_of(st, j + 1) ** 2
+    noise_rms = float(np.median(noise)) / decoder.RAYLEIGH_MEAN
+    one = [decoder.CwDecoder(fr) for _ in bins]
+    each = [decoder.CwDecoder(fr) for _ in bins]
+    names = ("dit", "frame", "last_mark", "sig", "valid", "state", "run", "symbol")
+    texts, at = ["" for _ in bins], 0
+    for n in rng.integers(0, 60, size=200):
+        block = p[at:at + n]
+        got = dict(accel.feed_channels(one, bins, block, noise_rms))
+        for j, (d, k) in enumerate(zip(each, bins)):
+            want = d.feed(np.sqrt(block[:, k]), noise_rms)
+            assert got.get(j, "") == want
+            assert all(getattr(one[j], a) == getattr(d, a) for a in names)
+            texts[j] += want
+        at += n
+    assert sum(len(t.split()) >= 3 for t in texts) >= 3, texts
+    with pytest.raises(IndexError):
+        accel.feed_channels(one[:1], np.array([nb], dtype=np.int64), p[:5], noise_rms)
+    with pytest.raises(ValueError):
+        accel.feed_channels(one, bins[:2], p[:5], noise_rms)
+
+
+def test_skimmer_with_and_without_the_batched_channels():
+    """Skimmer.process feeds its channels with accel.feed_channels when it can: the same spots and channel text as
+    feeding them one by one, on a busy band. The calls are counted, so the batched path is known to have run."""
+    import types
+
+    from cwskim import skimmer, synth
+    from cwskim.accel import accel
+    if accel is None or not hasattr(accel, "feed_channels"):
+        pytest.skip("cwskim._accel is not built")
+    fs = 48000
+    st = synth.make_stations(14, 0.4 * fs, seed=1, snr_db=(8, 25))
+    iq = synth.render(st, fs, 40.0, seed=1)
+    calls = [0]
+
+    def counted(*a):
+        calls[0] += 1
+        return accel.feed_channels(*a)
+
+    names = [k for k in dir(accel) if not k.startswith("__") and k != "feed_channels"]
+    with_batch = types.SimpleNamespace(**{k: getattr(accel, k) for k in names}, feed_channels=counted)
+    without = types.SimpleNamespace(**{k: getattr(accel, k) for k in names})
+    out = []
+    for use in (with_batch, without):
+        skimmer.accel = use
+        try:
+            sk = skimmer.Skimmer(fs, 0.0, start_time=0.0)
+            for i in range(0, len(iq), fs // 10):
+                sk.process(iq[i:i + fs // 10])
+            sk.flush()
+        finally:
+            skimmer.accel = accel
+        out.append(([(s.call, s.freq_hz, s.time, s.snr_db, s.wpm) for s in sk.spots],
+                    {b: ch.text for b, ch in sk.channels.items()}))
+    assert calls[0] > 100
+    assert len(out[0][0]) >= 5
+    assert out[0] == out[1]
+
+
 def test_wav_blocks_with_and_without_cpp(tmp_path):
     """read_iq_wav gives the same samples with accel.pcm_to_iq as with NumPy: 16, 24 and 32 bits, the extremes
     included, and with I and Q swapped."""
