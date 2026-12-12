@@ -175,8 +175,25 @@ class Skimmer:
             self.on_frames(p)
             if st is not None:
                 lap("rows")
-        for ch in list(self.channels.values()):
-            self._feed(ch, np.sqrt(p[:, ch.bin]), noise_rms)
+        chans = list(self.channels.values())
+        if chans and accel is not None and hasattr(accel, "feed_channels") and isinstance(chans[0].decoder, accel.CwCore):
+            # every decoder in one C++ call (the column, the square root, the decoding), then the text in Python,
+            # channel by channel in the same order as below: no channel's text changes another's decoder
+            t0 = time.perf_counter() if st is not None else 0.0
+            got = dict(accel.feed_channels([ch.decoder for ch in chans],
+                                           np.fromiter((ch.bin for ch in chans), np.int64, len(chans)), p, noise_rms))
+            if st is not None:
+                st["decode"] = st.get("decode", 0.0) + time.perf_counter() - t0
+                st["feeds"] = st.get("feeds", 0.0) + len(chans)
+            for i, ch in enumerate(chans):
+                text = got.get(i)
+                if text:
+                    self._text(ch, text)
+                elif not ch.junk and ch.tracker.pending:
+                    self._spot(ch, ch.tracker.due(self.now))
+        else:
+            for ch in chans:
+                self._feed(ch, np.sqrt(p[:, ch.bin]), noise_rms)
         if st is not None:
             lap("channels")
         self._since_detect += len(p)
@@ -305,10 +322,13 @@ class Skimmer:
             text = ch.decoder.feed(amp, noise_rms)
             st["decode"] = st.get("decode", 0.0) + time.perf_counter() - t
             st["feeds"] = st.get("feeds", 0.0) + 1
-        if not text:
-            if not ch.junk:
-                self._spot(ch, ch.tracker.due(self.now))
-            return
+        if text:
+            self._text(ch, text)
+        elif not ch.junk and ch.tracker.pending:     # (due finds nothing when nothing is pending)
+            self._spot(ch, ch.tracker.due(self.now))
+
+    def _text(self, ch: Channel, text: str) -> None:
+        """A channel decoded some text: update it and its calls."""
         ch.text = (ch.text + text)[-400:]
         ch.junk = looks_like_junk(ch.text, ch.decoder.wpm)
         if ch.junk:                       # keep decoding, so it recovers if real CW appears, but stay quiet
